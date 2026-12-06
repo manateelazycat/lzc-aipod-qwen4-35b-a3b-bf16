@@ -17,7 +17,7 @@ if [ -n "${NSYS_SESSION:-}" ] && [ "${NODE_RANK}" = "0" ]; then
   EXTRA_DOCKER_ARGS+=(-v /usr/local/bin/nsys:/usr/local/bin/nsys:ro -v /opt/nvidia/nsight-systems:/opt/nvidia/nsight-systems:ro -v /data/work/qwen4-bf16/nsys:/nsys)
 fi
 
-DEFAULT_SPEC_ARGS="--speculative-algorithm DFLASH --speculative-draft-model-path /dflash2 --speculative-dflash-block-size 4 --speculative-draft-kv-cache-dtype bf16 --speculative-use-block-verification --cuda-graph-max-bs-decode 16"
+DEFAULT_SPEC_ARGS="--speculative-algorithm DFLASH --speculative-draft-model-path /dflash2 --speculative-dflash-block-size 4 --speculative-draft-kv-cache-dtype bf16 --speculative-use-block-verification --speculative-draft-attention-backend fa4 --cuda-graph-max-bs-decode 16"
 SPEC_ARGS="${EXTRA_SGLANG_ARGS:-$DEFAULT_SPEC_ARGS}"
 
 CMD=(python3 -m sglang.launch_server
@@ -30,10 +30,12 @@ CMD=(python3 -m sglang.launch_server
   --dist-init-addr "${DIST_INIT_ADDR}"
   --dtype bfloat16
   --kv-cache-dtype "${KV_CACHE_DTYPE:-bfloat16}"
-  --mem-fraction-static "${MEM_FRAC:-0.76}"
+  --mem-fraction-static "${MEM_FRAC:-0.83}"
   --max-running-requests "${MAX_REQ:-16}"
-  --context-length "${CTX_LEN:-131072}"
+  --context-length "${CTX_LEN:-3145728}"
   --chunked-prefill-size "${CHUNK_SIZE:-8192}"
+  --disable-prefill-cuda-graph
+  --max-mamba-cache-size "${MAX_MAMBA_CACHE:-128}"
   --no-ple-offload-embedding
   --qsa-indexer-dtype "${QSA_IDX_DTYPE:-bfloat16}"
   --linear-attn-prefill-backend "${LIN_PREFILL:-flashinfer}"
@@ -119,6 +121,7 @@ docker run -d \
   -e QWEN4_THOR_NVFP4_LMHEAD=0 \
   -e QWEN4_THOR_DFLASH_NVFP4=0 \
   -e QWEN4_THOR_DUAL_VERIFY="${QWEN4_THOR_DUAL_VERIFY:-0}" \
+  -e SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="${DFLASH_KV_RING:-1}" \
   -e SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER="${SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER:-1}" \
   -e SGLANG_OPT_DFLASH_AUX_GRAPH="${SGLANG_OPT_DFLASH_AUX_GRAPH:-0}" \
   -e SGLANG_OPT_DFLASH_AUX_OVERLAP="${SGLANG_OPT_DFLASH_AUX_OVERLAP:-0}" \
@@ -133,6 +136,7 @@ docker run -d \
   -e THOR_HC_PREFILL_OPT="${THOR_HC_PREFILL_OPT:-1}" \
   -e QWEN4_THOR_QSA_TRTLLM_DECODE="${QWEN4_THOR_QSA_TRTLLM_DECODE:-0}" \
   -e TILELANG_CACHE_DIR=/root/.cache/tilelang \
+  -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN="${ALLOW_LONGER_CTX:-1}" \
   -e SGLANG_ENABLE_JIT_DEEPGEMM=0 \
   -e SGLANG_DEEPGEMM_PDL=0 \
   -e TRITON_CACHE_DIR=/root/.triton \

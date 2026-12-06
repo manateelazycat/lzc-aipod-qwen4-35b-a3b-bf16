@@ -1,3 +1,9 @@
+0.1.1
+
+1. 启用预填充图瘦身（--disable-prefill-cuda-graph）、128 槽 Mamba 缓存与纯 BF16 DFlash2 FA4 环形草稿 KV，在整机稳留 14 GiB 零页回收前提下将最大上下文由 128K 提升 24 倍至 3M（3,145,728 tokens，纯 BF16 KV 池达 3.44M tokens）。
+2. 全线性能大幅跃升（纯 BF16 DFlash2 零量化）：单流解码 92.7 TPS（纯解码 98.0 / 峰值 99.5 TPS）、4 并发 282.6 TPS、8 并发 249.5 TPS（单流 36.5 TPS）、1K/4K/16K 冷预填充 4,789.5 / 8,022.3 / 8,193.7 TPS、TTFT 131–156ms。
+3. 统一采用 1280×1280 官方 Qwen 家族 LPK Logo。
+
 0.1.0
 
-首发 Qwen 4 35B A3B TP2 满血 BF16（零量化）双机 AGX Thor（SM110）LPK，集成 100GbE TMR 零拷贝 RDMA、SM110a BF16 TensorCore 核函数与纯 BF16 DFlash2 块扩散投机解码：单流解码 85.9 TPS（纯解码 89.6 / 峰值 99.5 TPS）、八并发 234.0 TPS、4K/16K 预填充 7354.7/7704.1 TPS、短提示 TTFT 110–131ms。
+首发 Qwen 4 35B A3B TP2 满血 BF16（零量化）双机 AGX Thor（SM110）LPK。

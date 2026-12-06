@@ -1,3 +1,9 @@
+0.1.1
+
+1. Enable prefill-graph slimming (--disable-prefill-cuda-graph), 128-slot Mamba cache, and pure-BF16 DFlash2 FA4 ring draft KV, expanding max context 24x from 128K to 3M (3,145,728 tokens; 3.44M BF16 KV pool) with 14 GiB free per node and zero page reclaim.
+2. Major all-around speedups (100% unquantized BF16 DFlash2): 92.7 TPS single-stream (98.0 decode / 99.5 peak), 282.6 TPS 4-way, 249.5 TPS 8-way (36.5/stream), cold 1K/4K/16K prefill 4,789.5 / 8,022.3 / 8,193.7 TPS, TTFT 131–156ms.
+3. Unify LPK icon with the official 1280x1280 Qwen family logo.
+
 0.1.0
 
-Initial release of Qwen 4 35B A3B TP2 full-precision BF16 (zero quantization) dual AGX Thor (SM110) LPK featuring 100GbE TMR zero-copy RDMA, SM110a BF16 TensorCore kernels, and pure BF16 DFlash2 block-diffusion speculative decoding: 85.9 TPS single-stream (89.6 decode / 99.5 peak), 234.0 TPS 8-concurrency, 7354.7/7704.1 TPS 4K/16K prefill, 110–131ms TTFT.
+Initial release of Qwen 4 35B A3B TP2 full-precision BF16 (zero quantization) dual AGX Thor (SM110) LPK.

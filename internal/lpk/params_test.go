@@ -16,6 +16,7 @@ func TestParameterContractEnforcement(t *testing.T) {
 
 	for _, query := range []string{
 		"/api/v1/deployments/requirements?serialNumber=sn-1",
+		"/api/v1/deployments/requirements?serialNumber=sn-1&contextLength=3145728&modelProvider=modelscope",
 		"/api/v1/deployments/requirements?serialNumber=sn-1&contextLength=131072&modelProvider=modelscope",
 		"/api/v1/deployments/requirements?serialNumber=sn-1&contextLength=32768&modelProvider=huggingface",
 	} {
@@ -50,7 +51,7 @@ func TestParameterContractEnforcement(t *testing.T) {
 		`{"serialNumber":"sn-1","parameters":{"unknownKey":"abc"}}`,
 		`{"serialNumber":"sn-1","concurrency":1}`,
 		`{"serialNumber":"sn-1","parameters":{"contextLength":131072.5}}`,
-		`{"serialNumber":"sn-1","parameters":{"contextLength":524288}}`,
+		`{"serialNumber":"sn-1","parameters":{"contextLength":4194304}}`,
 		`{"serialNumber":"sn-1","parameters":{"modelProvider":"registry"}}`,
 		`{"serialNumber":"sn-1","mode":"turbo"}`,
 	}

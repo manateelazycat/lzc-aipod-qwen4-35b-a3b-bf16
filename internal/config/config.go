@@ -2,8 +2,8 @@ package config
 
 const (
 	PackageID            = "cloud.lazycat.aipod.qwen4-35b-a3b-bf16"
-	Version              = "0.1.0"
-	PublicServiceName    = "Qwen4 35B A3B BF16"
+	Version              = "0.1.1"
+	PublicServiceName    = "Qwen 4 35B A3B TP2"
 	PublicModelID        = "qwen4-35b-a3b-bf16"
 	DefaultServiceName   = "qwen4-35b-a3b-bf16"
 	DefaultAPIPort       = 18146
@@ -23,8 +23,8 @@ const (
 	EngineLlamaCpp = "llamacpp"
 
 	MinContextLength     = 16384
-	MaxContextLength     = 262144
-	DefaultContextLength = 65536
+	MaxContextLength     = 3145728
+	DefaultContextLength = 3145728
 	ContextLengthStep    = 1024
 	MaxConcurrency       = 4
 	DefaultModelProvider = "modelscope"

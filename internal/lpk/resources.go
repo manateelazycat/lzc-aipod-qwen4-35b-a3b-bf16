@@ -60,22 +60,22 @@ func (a memoryAssessment) insufficientMemoryMessage() string {
 		formatBytesGiB(a.AvailableBytes), formatBytesGiB(a.ProjectedAvailableBytes), formatBytesGiB(a.Budget.RequiredBytes))
 }
 
-// ComputeMemoryBudget calculates Qwen4-35B-A3B full-precision BF16 unified-memory requirements.
+// ComputeMemoryBudget calculates Qwen4-35B-A3B full-precision BF16 unified-memory requirements per Thor node (TP=2).
 // Because 30 of 40 layers are Gated DeltaNet linear_attention (constant recurrent state)
-// and only 10 layers use full_attention (2 KV heads, 256 head_dim), BF16 KV cache scales at
-// 20,480 B/token, plus bounded ~1.0 GiB DeltaNet state and ~105.9 GiB unquantized BF16 weights.
+// and only 10 layers use full_attention (2 KV heads split across TP=2 -> 1 local KV head, 256 head_dim),
+// per-node BF16 KV cache scales at 10,240 B/token, plus ~2.2 GiB DeltaNet state (128 slots) and ~53.0 GiB per-rank BF16 weights.
 func ComputeMemoryBudget(target string, totalDeviceBytes int64, contextLength int, manifest *LoadedManifests) MemoryBudget {
-	var weightsBytes int64 = 113675729470
+	var weightsBytes int64 = 113675729470 / 2
 	var draftBytes int64 = 0
-	var kvPerTokenBytes int64 = 20480 // 10 full_attention layers * 2 (K+V) * 2 kv_heads * 256 head_dim * 2B
-	var runtimeOverhead int64 = 2048 << 20
+	var kvPerTokenBytes int64 = 10240 // TP=2 per-rank: 10 full_attention layers * 2 (K+V) * 1 kv_head * 256 head_dim * 2B
+	var runtimeOverhead int64 = 12 << 30
 	var headroom int64 = 2048 << 20
 	var sysSafety int64 = 6144 << 20
-	var gpuUtil float64 = 0.90
+	var gpuUtil float64 = 0.83
 
 	if target == config.TargetThor {
-		weightsBytes = 113675729470
-		gpuUtil = 0.90
+		weightsBytes = 113675729470 / 2
+		gpuUtil = 0.83
 		headroom = 2048 << 20
 		sysSafety = 6144 << 20
 	}
@@ -124,21 +124,21 @@ func ComputeMemoryBudget(target string, totalDeviceBytes int64, contextLength in
 					}
 				}
 				if gBytesFallback > modelSum {
-					weightsBytes = gBytesFallback
+					weightsBytes = gBytesFallback / 2
 				} else {
-					weightsBytes = modelSum
+					weightsBytes = modelSum / 2
 				}
 			} else {
-				weightsBytes = modelSum
+				weightsBytes = modelSum / 2
 			}
 		}
 		if draftSum > 0 {
-			draftBytes = draftSum
+			draftBytes = draftSum / 2
 		}
 	}
 
-	// Constant DeltaNet linear-attention state (~1 GiB across max_num_seqs=4) + 10-layer linear KV
-	linearStateBytes := int64(1 << 30)
+	// Constant DeltaNet linear-attention state (~2.2 GiB across 128 slots) + 10-layer TP=2 per-rank KV
+	linearStateBytes := int64(2250 << 20)
 	fullKVBytes := int64(contextLength) * kvPerTokenBytes
 	kvBytes := linearStateBytes + fullKVBytes
 	required := weightsBytes + draftBytes + runtimeOverhead + kvBytes + headroom

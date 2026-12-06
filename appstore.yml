@@ -6,14 +6,14 @@ locales:
   zh:
     id: 0
     name: Qwen 4 35B A3B TP2
-    brief: 双台懒猫 AI 算力舱（2 × AGX Thor）100GbE 光口 TMR 零拷贝 TP=2 满血 BF16 多模态大模型推理，支持纯 BF16 DFlash2 加速
+    brief: 双台懒猫 AI 算力舱（2 × AGX Thor）100GbE 光口 TMR 零拷贝 TP=2 满血 BF16 多模态大模型，支持 3M 超长上下文与纯 BF16 DFlash2
     description: |
-      Qwen 4 35B A3B TP2 面向两台 128GB 懒猫 AI 算力舱（2 × NVIDIA AGX Thor T5000）深度优化，基于 4×25GbE（100GbE）光口 TMR 零拷贝 RDMA、自研 SM110a BF16 TensorCore 核函数与纯 BF16 DFlash2 块扩散投机解码，实现全链路 100% 满血 BF16（零量化）无损推理：
-      - 单流代码解码 85.9 TPS（纯解码 89.6 TPS，稳态峰值 99.5 TPS），2 并发 171.6 TPS，4 并发 274.2 TPS，8 并发 234.0 TPS
-      - 1K / 4K / 16K 预填充 4,269 / 7,355 / 7,704 TPS，短提示首字延迟 TTFT 110–131ms
-      - 原生支持图文多模态输入、Thinking 思考链与工具调用，支持 128K 上下文
-      - 深度集成 AI Pod 模型广场一键部署、OpenAI 兼容 API、Pi Agent 配置与 /metrics Token 统计
-    keywords: Qwen4,BF16,TP2,TMR,DFlash2,AGX Thor,AI Pod,多模态,大模型
+      Qwen 4 35B A3B TP2 面向两台 128GB 懒猫 AI 算力舱（2 × NVIDIA AGX Thor T5000）深度优化，基于 4×25GbE（100GbE）光口 TMR 零拷贝 RDMA、自研 SM110a BF16 TensorCore 核函数与纯 BF16 DFlash2（FA4 + 环形草稿 KV），实现全链路 100% 满血 BF16（零量化）无损推理：
+      - 上下文高达 3M（3,145,728 tokens），单卡纯 BF16 KV 池达 3.44M tokens，整机常驻 108 GiB 稳留 14 GiB 余量、零页回收
+      - 单流代码解码 92.7 TPS（纯解码 98.0 TPS，稳态峰值 99.5 TPS），2 并发 163.3 TPS，4 并发 282.6 TPS，8 并发 249.5 TPS（单流 36.5 TPS）
+      - 1K / 4K / 16K 冷预填充 4,789.5 / 8,022.3 / 8,193.7 TPS，TTFT 131–156ms（1K 0.247s / 4K 0.610s / 16K 2.376s）
+      - 原生支持图文多模态输入、Thinking 思考链与工具调用，深度集成 AI Pod 模型广场一键部署、OpenAI 兼容 API、Pi Agent 配置与 /metrics Token 统计
+    keywords: Qwen4,BF16,TP2,TMR,DFlash2,3M,AGX Thor,AI Pod,多模态,大模型
     source: https://github.com/manateelazycat/lzc-aipod-qwen4-35b-a3b-bf16
     source_author: AI Pod
     support_pc: true
@@ -29,14 +29,14 @@ locales:
   en:
     id: 0
     name: Qwen 4 35B A3B TP2
-    brief: Dual NVIDIA AGX Thor 100GbE optical TMR zero-copy TP=2 full-precision BF16 multimodal LLM with pure BF16 DFlash2
+    brief: Dual NVIDIA AGX Thor 100GbE optical TMR zero-copy TP=2 full-precision BF16 multimodal LLM with 3M context and pure BF16 DFlash2
     description: |
-      Qwen 4 35B A3B TP2 is engineered for two 128GB LazyCat AI Pods (2 × NVIDIA AGX Thor T5000) over 4×25GbE (100GbE) optical TMR zero-copy RDMA, combining custom SM110a BF16 TensorCore kernels and pure-BF16 DFlash2 block-diffusion speculative decoding with 100% unquantized BF16 precision:
-      - Single-stream code 85.9 TPS (89.6 decode / 99.5 peak), 2-way 171.6 TPS, 4-way 274.2 TPS, 8-way 234.0 TPS
-      - 1K / 4K / 16K prefill 4,269 / 7,355 / 7,704 TPS, short-prompt TTFT 110–131ms
-      - Native vision-language multimodal understanding, thinking reasoning, tool calling, and 128K context
-      - Seamless AI Pod Model Plaza deployment, OpenAI-compatible API, Pi Agent config, and /metrics token statistics
-    keywords: Qwen4,BF16,TP2,TMR,DFlash2,AGX Thor,AI Pod,Multimodal,LLM
+      Qwen 4 35B A3B TP2 is engineered for two 128GB LazyCat AI Pods (2 × NVIDIA AGX Thor T5000) over 4×25GbE (100GbE) optical TMR zero-copy RDMA, combining custom SM110a BF16 TensorCore kernels and pure-BF16 DFlash2 (FA4 + ring draft KV) with 100% unquantized BF16 precision:
+      - Up to 3M (3,145,728 tokens) context backed by a 3.44M-token BF16 KV pool (~108 GiB per node, 14 GiB free headroom, zero page reclaim)
+      - Single-stream code 92.7 TPS (98.0 decode / 99.5 peak), 2-way 163.3 TPS, 4-way 282.6 TPS, 8-way 249.5 TPS (36.5/stream)
+      - Cold 1K / 4K / 16K prefill 4,789.5 / 8,022.3 / 8,193.7 TPS, TTFT 131–156ms (1K 0.247s / 4K 0.610s / 16K 2.376s)
+      - Native vision-language multimodal understanding, thinking reasoning, tool calling, OpenAI-compatible API, Pi Agent config, and /metrics token statistics
+    keywords: Qwen4,BF16,TP2,TMR,DFlash2,3M,AGX Thor,AI Pod,Multimodal,LLM
     source: https://github.com/manateelazycat/lzc-aipod-qwen4-35b-a3b-bf16
     source_author: AI Pod
     support_pc: true
