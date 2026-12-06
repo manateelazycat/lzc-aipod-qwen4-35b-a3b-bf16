@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+dist/
+artifacts/
+lpk/content-dev/
+.lzc-cli-cache/
+.lzc-cli-*
+.env
+.env.*
+*.tmp
+*.nsys-rep
+*.ncu-rep
+*.sqlite

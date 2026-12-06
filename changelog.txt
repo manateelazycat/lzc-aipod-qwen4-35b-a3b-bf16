@@ -1,0 +1,3 @@
+0.1.0
+
+首发 Qwen 4 35B A3B TP2 满血 BF16（零量化）双机 AGX Thor（SM110）LPK，集成 100GbE TMR 零拷贝 RDMA、SM110a BF16 TensorCore 核函数与纯 BF16 DFlash2 块扩散投机解码：单流解码 85.9 TPS（纯解码 89.6 / 峰值 99.5 TPS）、八并发 234.0 TPS、4K/16K 预填充 7354.7/7704.1 TPS、短提示 TTFT 110–131ms。

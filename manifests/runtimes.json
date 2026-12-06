@@ -1,0 +1,111 @@
+{
+  "schema": "model-host.runtime-images.v1",
+  "status": "released",
+  "targets": {
+    "thor": {
+      "target": "thor",
+      "displayName": "AGX Thor 128GB (SM110 / CUDA 13.0)",
+      "image": "local/qwen4-35b-a3b-thor:0.3.0",
+      "imageId": "sha256:3fa644755a2eda83530d0415fba27579a8a01834e16c83a8e7c8d6d31abe44a2",
+      "configImageId": "sha256:3fa644755a2eda83530d0415fba27579a8a01834e16c83a8e7c8d6d31abe44a2",
+      "runtimeImageSha256": "a8d4bef3029a3045adbf58a62f63cb77901a5d57b917affdc8b77144f1b33734",
+      "name": "qwen4-35b-a3b-thor-0.3.0.tar.gz",
+      "size": 10626463038,
+      "unpackedSize": 10678940123,
+      "sha256": "a8d4bef3029a3045adbf58a62f63cb77901a5d57b917affdc8b77144f1b33734",
+      "compatibility": {
+        "architecture": "arm64",
+        "gpuArchitecture": "sm110",
+        "cudaVersion": "13.0",
+        "l4tPrefixes": ["38.4.", "39."]
+      },
+      "launchProfile": {
+        "engine": "sglang",
+        "kvCacheDtype": "bfloat16",
+        "mambaSsmCacheDtype": "bfloat16",
+        "maxNumSeqs": 16,
+        "maxNumBatchedTokens": 8192,
+        "enforceEager": false,
+        "enablePrefixCaching": true,
+        "reasoningParser": "qwen4",
+        "toolCallParser": "qwen4",
+        "gpuMemoryUtilHigh": 0.78,
+        "gpuMemoryUtil64GB": 0.78,
+        "mountHostPtxas": true,
+        "extraEnv": {
+          "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+          "CUBLAS_WORKSPACE_CONFIG": ":32768:2",
+          "CUBLASLT_WORKSPACE_SIZE": "33554432",
+          "NCCL_BUFFSIZE": "33554432",
+          "OMP_NUM_THREADS": "2",
+          "TMR_BASE_CORE": "10",
+          "TMR_EXTREME": "1",
+          "QWEN4_TMR_ROCE_AR": "1",
+          "QWEN4_TMR_ROCE_AR_MAX_BYTES": "8388608",
+          "QWEN4_THOR_SHARDED_VERIFY": "1",
+          "QWEN4_THOR_SHARDED_DRAFT": "1",
+          "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": "1",
+          "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND": "0",
+          "SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED": "1",
+          "SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER": "1",
+          "SGLANG_OPT_DFLASH_AUX_GRAPH": "0",
+          "SGLANG_OPT_DFLASH_AUX_OVERLAP": "0",
+          "SGLANG_OPT_DFLASH_COMMIT_METADATA": "1",
+          "SGLANG_OPT_DFLASH_TP_AUX_FC": "1",
+          "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY": "1",
+          "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH": "1",
+          "QWEN4_THOR_GDN_NORM_SM110": "1",
+          "QWEN4_THOR_BF16_MOE_SM110": "1",
+          "QWEN4_THOR_BF16_MOE_MAX_M": "32",
+          "QWEN4_THOR_SHARED_EXPERT_SM110": "1",
+          "QWEN4_THOR_DENSE_TC_SM110": "1",
+          "QWEN4_THOR_DENSE_TC_MIN_N": "256",
+          "QWEN4_THOR_LMHEAD_TC_SM110": "1",
+          "QWEN4_THOR_DFLASH_TC_SM110": "1",
+          "QWEN4_THOR_DUAL_VERIFY": "0",
+          "QWEN4_THOR_SM110": "1",
+          "QWEN4_THOR_KERNELS_OPT": "1",
+          "QWEN4_THOR_FUSED_GDN_NORM": "1",
+          "QWEN4_THOR_NVFP4_DENSE": "0",
+          "QWEN4_THOR_NVFP4_LMHEAD": "0",
+          "QWEN4_THOR_DFLASH_NVFP4": "0",
+          "QWEN4_THOR_HC_FP8": "0",
+          "QWEN4_THOR_MOE_FINALIZE_SM110": "0",
+          "QWEN4_THOR_QSA_TRTLLM_DECODE": "0",
+          "THOR_HC_PREFILL_OPT": "1",
+          "THOR_QSA_PREFILL_FA4": "1",
+          "THOR_QSA_TRITON_PREFILL_OPT": "1",
+          "TILELANG_CACHE_DIR": "/root/.cache/tilelang",
+          "SGLANG_ENABLE_JIT_DEEPGEMM": "0",
+          "SGLANG_DEEPGEMM_PDL": "0"
+        },
+        "extraArgs": [
+          "--dtype", "bfloat16",
+          "--trust-remote-code",
+          "--no-ple-offload-embedding",
+          "--qsa-indexer-dtype", "bfloat16",
+          "--linear-attn-prefill-backend", "flashinfer",
+          "--linear-attn-decode-backend", "flashinfer",
+          "--mamba-ssm-dtype", "bfloat16",
+          "--speculative-algorithm", "EAGLE",
+          "--speculative-num-steps", "1",
+          "--speculative-eagle-topk", "1",
+          "--speculative-num-draft-tokens", "2",
+          "--cuda-graph-max-bs-decode", "16"
+        ]
+      },
+      "sources": {
+        "huggingface": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "735e628fc4371ab6ba84762f3c6a3a69b8709266",
+          "path": "thor/qwen4-35b-a3b-thor-0.3.0.tar.gz"
+        },
+        "modelscope": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "9ee6066414147604e730079cfe72d9501e038a99",
+          "path": "thor/qwen4-35b-a3b-thor-0.3.0.tar.gz"
+        }
+      }
+    }
+  }
+}

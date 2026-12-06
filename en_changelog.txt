@@ -1,0 +1,3 @@
+0.1.0
+
+Initial release of Qwen 4 35B A3B TP2 full-precision BF16 (zero quantization) dual AGX Thor (SM110) LPK featuring 100GbE TMR zero-copy RDMA, SM110a BF16 TensorCore kernels, and pure BF16 DFlash2 block-diffusion speculative decoding: 85.9 TPS single-stream (89.6 decode / 99.5 peak), 234.0 TPS 8-concurrency, 7354.7/7704.1 TPS 4K/16K prefill, 110–131ms TTFT.

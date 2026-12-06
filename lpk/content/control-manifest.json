@@ -1,0 +1,11 @@
+{
+  "schema": "model-host.control-manifest.v1",
+  "status": "released",
+  "package": "cloud.lazycat.aipod.qwen4-35b-a3b-bf16",
+  "version": "0.1.0",
+  "bundled": true,
+  "binaryName": "qwen4-bf16-lpk",
+  "binarySha256": "ccb74335e7460acb642f0ce221e771b4144edb2cd4d40a36a5f9dbbadb16c08b",
+  "size": 3066112,
+  "sha256": "19f614c2a9c63589312d42bb0c3eac022048aa54d7d503820936a3883b44dff1"
+}
