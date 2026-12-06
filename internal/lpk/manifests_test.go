@@ -103,7 +103,7 @@ func TestMultiEngineComposeGenerationAndSanitization(t *testing.T) {
 		`AIPOD_METRICS_PORT: "18146"`,
 		`VLLM_MARLIN_USE_ATOMIC_ADD: "1"`,
 		`--served-model-name","qwen4-35b-a3b-bf16"`,
-		`--gpu-memory-utilization","0.83"`,
+		`--gpu-memory-utilization","0.825"`,
 		`--quantization","modelopt"`,
 		`--mamba-ssm-cache-dtype","bfloat16"`,
 		`\"method\":\"mtp\",\"num_speculative_tokens\":2`,

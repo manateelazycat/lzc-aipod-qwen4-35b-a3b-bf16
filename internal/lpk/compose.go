@@ -166,7 +166,7 @@ func buildVLLMArgs(lp RuntimeLaunchProfile, groups []ModelGroupEntry, contextLen
 		"--max-model-len", strconv.Itoa(contextLength),
 		"--max-num-seqs", strconv.Itoa(maxSeqs),
 		"--max-num-batched-tokens", strconv.Itoa(maxBatched),
-		"--gpu-memory-utilization", fmt.Sprintf("%.2f", gpuUtil),
+		"--gpu-memory-utilization", fmt.Sprintf("%.3g", gpuUtil),
 		"--limit-mm-per-prompt", mmLimit,
 	}
 	if lp.Quantization != "" {
@@ -224,7 +224,7 @@ func buildSGLangArgs(lp RuntimeLaunchProfile, contextLength, maxSeqs, maxBatched
 		"--context-length", strconv.Itoa(contextLength),
 		"--max-running-requests", strconv.Itoa(maxSeqs),
 		"--chunked-prefill-size", strconv.Itoa(maxBatched),
-		"--mem-fraction-static", fmt.Sprintf("%.2f", gpuUtil),
+		"--mem-fraction-static", fmt.Sprintf("%.3g", gpuUtil),
 		"--enable-metrics",
 	}
 	if lp.Quantization != "" {

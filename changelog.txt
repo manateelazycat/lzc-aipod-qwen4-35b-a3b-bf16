@@ -1,3 +1,9 @@
+0.1.2
+
+1. 落地 Blackwell 硬件 RDMA-PDL 三级重叠调度（1-CTA TMR AllReduce 等待网络回包期间由其余 19 个 SM 并行预读下游 Hyper-Connections 权重，GPU 忙碌率提升至 99.66%）。
+2. 为 DFlash2 草稿阶段引入 131K 纯 BF16 均衡热词表短名单（双卡各 65,536 行，100% 覆盖代码/英文 + 94.5% 常用中文，目标验证仍使用完整 248,320 满血 BF16 词表确保 100% 数学无损）与单次打包 AllGather，草稿 lm_head 耗时减半。
+3. 全线纯 BF16 DFlash2 实测性能再创新高（保留完整 3M 上下文 / 3.37M KV 池，MEM_FRAC=0.825 零页回收）：单流代码 98.6 TPS（纯解码 104.1 / 峰值 119.3 TPS）、中文散文 55.8 TPS、2 并发 171.3 TPS、4 并发 292.0 TPS、8 并发 250.8 TPS（单流 36.6 TPS）、1K/4K/16K 预填充 4,816.8 / 7,989.6 / 8,178.2 TPS、TTFT 132–145ms。
+
 0.1.1
 
 1. 启用预填充图瘦身（--disable-prefill-cuda-graph）、128 槽 Mamba 缓存与纯 BF16 DFlash2 FA4 环形草稿 KV，在整机稳留 14 GiB 零页回收前提下将最大上下文由 128K 提升 24 倍至 3M（3,145,728 tokens，纯 BF16 KV 池达 3.44M tokens）。

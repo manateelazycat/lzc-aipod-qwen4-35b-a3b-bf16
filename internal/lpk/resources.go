@@ -71,11 +71,11 @@ func ComputeMemoryBudget(target string, totalDeviceBytes int64, contextLength in
 	var runtimeOverhead int64 = 12 << 30
 	var headroom int64 = 2048 << 20
 	var sysSafety int64 = 6144 << 20
-	var gpuUtil float64 = 0.83
+	var gpuUtil float64 = 0.825
 
 	if target == config.TargetThor {
 		weightsBytes = 113675729470 / 2
-		gpuUtil = 0.83
+		gpuUtil = 0.825
 		headroom = 2048 << 20
 		sysSafety = 6144 << 20
 	}

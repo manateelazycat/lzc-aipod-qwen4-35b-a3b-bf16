@@ -205,7 +205,7 @@ extern "C" int bf16_gemm_k2048_tc_out_launch(
     (void)cudaGetLastError();
     auto px = (const __nv_bfloat16*)x;
     auto pw = (const __nv_bfloat16*)w;
-    if (M <= 16 && (N == 6176 || N >= 65536) && (N & 31) == 0) {
+    if (M <= 16 && (N == 6176 || N >= 16384) && (N & 31) == 0) {
         if (M <= 8) {
             if (out_fp32) bf16_gemm_k2048_n32_tc_sm110_kernel<4, true, false><<<N>>5, 128, 0, stream>>>(px, pw, out, M, N);
             else bf16_gemm_k2048_n32_tc_sm110_kernel<4, false, false><<<N>>5, 128, 0, stream>>>(px, pw, out, M, N);

@@ -751,3 +751,162 @@ if os.environ.get("QWEN4_THOR_DFLASH_TC_SM110", "1") == "1":
         sys.stderr.flush()
 
     sys.meta_path.insert(0, _DflashTcFinder())
+
+
+if os.environ.get("QWEN4_THOR_DFLASH_HOT_VOCAB", "").strip():
+    import importlib.abc
+
+    def _build_balanced_hot_lm_head(lm_head, hot_path):
+        import json, torch, torch.distributed as dist
+        if getattr(lm_head, "_q4_hot_w", None) is not None:
+            return
+        if lm_head.tp_size != 2:
+            return
+        weight = getattr(lm_head, "weight", None)
+        if weight is None or not weight.is_cuda or weight.dtype != torch.bfloat16:
+            return
+        num_org = int(lm_head.shard_indices.num_org_elements)
+        org_start = int(lm_head.shard_indices.org_vocab_start_index)
+        tp_group = lm_head.tp_group
+        rank = tp_group.rank_in_group
+        peer = 1 - rank
+        dev = weight.device
+        w_slice = weight[:num_org].contiguous()
+        raw_ids = json.load(open(hot_path))
+        vocab_total = num_org * 2
+        ids = [int(x) for x in raw_ids if 0 <= int(x) < vocab_total]
+        aligned = (len(ids) // 64) * 64
+        ids = ids[:aligned]
+        half = aligned // 2
+        my_ids = ids[:half] if rank == 0 else ids[half:]
+        peer_ids = ids[half:] if rank == 0 else ids[:half]
+        my_lo, my_hi = org_start, org_start + num_org
+        peer_lo = num_org if rank == 0 else 0
+        peer_hi = peer_lo + num_org
+        send_local = [x - my_lo for x in peer_ids if my_lo <= x < my_hi]
+        my_local_pos = [i for i, x in enumerate(my_ids) if my_lo <= x < my_hi]
+        my_local_idx = [my_ids[i] - my_lo for i in my_local_pos]
+        my_remote_pos = [i for i, x in enumerate(my_ids) if peer_lo <= x < peer_hi]
+        pg = tp_group.device_group
+        hidden = w_slice.shape[1]
+        send_t = w_slice[torch.tensor(send_local, dtype=torch.long, device=dev)].contiguous() if send_local else torch.empty((0, hidden), dtype=torch.bfloat16, device=dev)
+        recv_t = torch.empty((len(my_remote_pos), hidden), dtype=torch.bfloat16, device=dev)
+        peer_global = tp_group.ranks[peer]
+        if rank == 0:
+            if send_t.shape[0] > 0:
+                dist.send(send_t, dst=peer_global, group=pg)
+            if recv_t.shape[0] > 0:
+                dist.recv(recv_t, src=peer_global, group=pg)
+        else:
+            if recv_t.shape[0] > 0:
+                dist.recv(recv_t, src=peer_global, group=pg)
+            if send_t.shape[0] > 0:
+                dist.send(send_t, dst=peer_global, group=pg)
+        w_hot = torch.empty((half, hidden), dtype=torch.bfloat16, device=dev)
+        if my_local_pos:
+            w_hot[torch.tensor(my_local_pos, dtype=torch.long, device=dev)] = w_slice[torch.tensor(my_local_idx, dtype=torch.long, device=dev)]
+        if my_remote_pos:
+            w_hot[torch.tensor(my_remote_pos, dtype=torch.long, device=dev)] = recv_t
+        lm_head._q4_hot_w = w_hot.contiguous()
+        lm_head._q4_hot_ids = torch.tensor(my_ids, dtype=torch.int64, device=dev)
+        del send_t, recv_t
+        torch.cuda.empty_cache()
+        sys.stderr.write(f"[qwen4_dflash_hot_vocab pid={os.getpid()} rank={rank}] armed balanced BF16 shortlist: {half} rows/rank ({half*hidden*2/1048576:.1f} MB) from {hot_path}\n")
+        sys.stderr.flush()
+
+    class _DflashHotVocabFinder(importlib.abc.MetaPathFinder):
+        def __init__(self):
+            self._targets = {
+                "sglang.srt.models.dflash",
+                "sglang.srt.speculative.dflash_worker_v2",
+            }
+        def find_spec(self, fullname, path, target=None):
+            if fullname not in self._targets:
+                return None
+            idx = sys.meta_path.index(self)
+            for finder in sys.meta_path[idx + 1:]:
+                sp = finder.find_spec(fullname, path, target)
+                if sp is not None and sp.loader is not None:
+                    orig_exec = sp.loader.exec_module
+                    def _exec(m, _orig=orig_exec, _fn=fullname):
+                        _orig(m)
+                        self._targets.discard(_fn)
+                        if _fn == "sglang.srt.models.dflash":
+                            _patch_dflash_candidate_topk(m)
+                        elif _fn == "sglang.srt.speculative.dflash_worker_v2":
+                            _patch_selector_sampler_init(m)
+                    sp.loader.exec_module = _exec
+                    return sp
+            return None
+
+    def _patch_selector_sampler_init(mod):
+        import functools
+        cls = getattr(mod, "_SelectorDraftSampler", None)
+        if cls is None or getattr(cls.__init__, "_q4_hot_patched", False):
+            return
+        orig_init = cls.__init__
+        hot_path = os.environ.get("QWEN4_THOR_DFLASH_HOT_VOCAB", "").strip()
+        @functools.wraps(orig_init)
+        def _init_wrap(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            lm_head = getattr(self.draft_model, "lm_head", None)
+            if lm_head is not None and hot_path and os.path.isfile(hot_path):
+                _build_balanced_hot_lm_head(lm_head, hot_path)
+        _init_wrap._q4_hot_patched = True
+        cls.__init__ = _init_wrap
+
+    def _patch_dflash_candidate_topk(mod):
+        import functools, torch
+        orig_fn = getattr(mod, "candidate_topk", None)
+        if orig_fn is None or getattr(orig_fn, "_q4_hot_patched", False):
+            return
+        radix_topk = getattr(mod, "radix_topk")
+        fused_ag = getattr(mod, "_fused_candidate_all_gather")
+        hot_path = os.environ.get("QWEN4_THOR_DFLASH_HOT_VOCAB", "").strip()
+
+        @functools.wraps(orig_fn)
+        def _candidate_topk_hot(hidden, lm_head, k, *, with_partition=False, merged_unary_transform=None):
+            w_hot = getattr(lm_head, "_q4_hot_w", None)
+            hot_ids = getattr(lm_head, "_q4_hot_ids", None)
+            if w_hot is None and not torch.cuda.is_current_stream_capturing() and hot_path and os.path.isfile(hot_path):
+                _build_balanced_hot_lm_head(lm_head, hot_path)
+                w_hot = getattr(lm_head, "_q4_hot_w", None)
+                hot_ids = getattr(lm_head, "_q4_hot_ids", None)
+            if w_hot is not None and hot_ids is not None and not with_partition and lm_head.tp_size == 2:
+                hs = hidden.contiguous()
+                if hs.dtype != torch.bfloat16:
+                    hs = hs.to(torch.bfloat16)
+                logits = None
+                if hs.shape[-1] == 2048 and 1 <= hs.shape[0] <= 16:
+                    try:
+                        logits = _try_dense_tc(hs, w_hot, None, min_n=16384, max_n=262144, out=None, out_fp32=False)
+                    except NameError:
+                        logits = None
+                if logits is None:
+                    logits = torch.matmul(hs, w_hot.T)
+                vals, local_ids = radix_topk(logits, k)
+                global_ids = hot_ids.index_select(0, local_ids.reshape(-1)).view_as(local_ids).to(torch.int32)
+                packed = torch.stack((vals.float().view(torch.int32), global_ids), dim=-1).contiguous()
+                n_tok = packed.shape[0]
+                gathered = torch.empty((2, n_tok, k, 2), dtype=torch.int32, device=packed.device)
+                lm_head.tp_group._all_gather_into_tensor(gathered.view(2 * n_tok, k, 2), packed)
+                g_vals = gathered[:, :, :, 0].view(2, n_tok, k).permute(1, 0, 2).reshape(n_tok, 2 * k).view(torch.float32)
+                g_ids = gathered[:, :, :, 1].view(2, n_tok, k).permute(1, 0, 2).reshape(n_tok, 2 * k)
+                top_vals, sel = torch.topk(g_vals, k, dim=-1)
+                out_ids = torch.gather(g_ids, -1, sel).long()
+                out_vals = top_vals
+                if merged_unary_transform is not None:
+                    mult, softcap = merged_unary_transform
+                    if mult != 1.0:
+                        out_vals = out_vals * mult
+                    if softcap is not None:
+                        out_vals = torch.tanh(out_vals / softcap) * softcap
+                return out_ids, out_vals, None
+            return orig_fn(hidden, lm_head, k, with_partition=with_partition, merged_unary_transform=merged_unary_transform)
+
+        _candidate_topk_hot._q4_hot_patched = True
+        mod.candidate_topk = _candidate_topk_hot
+        sys.stderr.write(f"[qwen4_dflash_hot_vocab pid={os.getpid()}] hooked dflash.candidate_topk -> balanced BF16 shortlist\n")
+        sys.stderr.flush()
+
+    sys.meta_path.insert(0, _DflashHotVocabFinder())

@@ -2,7 +2,7 @@ package config
 
 const (
 	PackageID            = "cloud.lazycat.aipod.qwen4-35b-a3b-bf16"
-	Version              = "0.1.1"
+	Version              = "0.1.2"
 	PublicServiceName    = "Qwen 4 35B A3B TP2"
 	PublicModelID        = "qwen4-35b-a3b-bf16"
 	DefaultServiceName   = "qwen4-35b-a3b-bf16"

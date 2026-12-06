@@ -30,7 +30,7 @@ CMD=(python3 -m sglang.launch_server
   --dist-init-addr "${DIST_INIT_ADDR}"
   --dtype bfloat16
   --kv-cache-dtype "${KV_CACHE_DTYPE:-bfloat16}"
-  --mem-fraction-static "${MEM_FRAC:-0.83}"
+  --mem-fraction-static "${MEM_FRAC:-0.825}"
   --max-running-requests "${MAX_REQ:-16}"
   --context-length "${CTX_LEN:-3145728}"
   --chunked-prefill-size "${CHUNK_SIZE:-8192}"
@@ -130,6 +130,8 @@ docker run -d \
   -e SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY="${SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY:-1}" \
   -e SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH="${SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH:-1}" \
   -e QWEN4_THOR_DFLASH_TC_SM110="${QWEN4_THOR_DFLASH_TC_SM110:-1}" \
+  -e QWEN4_THOR_DFLASH_HOT_VOCAB="${QWEN4_THOR_DFLASH_HOT_VOCAB:-/data/work/qwen4-bf16/hot131k.json}" \
+  -e QWEN4_THOR_HC_RDMA_PREFETCH="${QWEN4_THOR_HC_RDMA_PREFETCH:-0}" \
   -e QWEN4_THOR_HC_FP8=0 \
   -e THOR_QSA_PREFILL_FA4="${THOR_QSA_PREFILL_FA4:-1}" \
   -e THOR_QSA_TRITON_PREFILL_OPT="${THOR_QSA_TRITON_PREFILL_OPT:-1}" \

@@ -2,6 +2,32 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+
+__device__ __forceinline__ void pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_trigger() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+template <typename K, typename... Args>
+static inline void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, K kernel, Args... args) {
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
 #include <string.h>
 
 namespace {
@@ -87,6 +113,7 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_1cta_kernel(
 
 
 
+    pdl_wait();
     const uint32_t seq = ld_relaxed_gpu(epoch) + 1u;
     const uint32_t slot = seq & 1u;
     uint4 *send_slot = reinterpret_cast<uint4 *>(send_base + (long long)slot * slot_bytes);
@@ -106,6 +133,7 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_1cta_kernel(
         fence_sc_sys();
         st_release_sys(ctrl + C_SEQ, seq);
     }
+    pdl_trigger();
 
     if (tid < n_hca) {
         const uint32_t *flag = reinterpret_cast<const uint32_t *>(
@@ -150,6 +178,7 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_multicta_kernel(
     const int tid = threadIdx.x;
     const int gtid = blockIdx.x * blockDim.x + tid;
     const int gstride = gridDim.x * blockDim.x;
+    pdl_wait();
     const uint32_t seq = ld_relaxed_gpu(epoch) + 1u;
     const uint32_t slot = seq & 1u;
     uint4 *send_slot = reinterpret_cast<uint4 *>(send_base + (long long)slot * slot_bytes);
@@ -175,6 +204,7 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_multicta_kernel(
     }
     __syncthreads();
 
+    pdl_trigger();
     const int peer = 1 - rank;
     if (is_leader_cta) {
         if (tid < n_hca) {
@@ -236,6 +266,7 @@ __global__ void __launch_bounds__(512) tmr_allgather_multicta_kernel(
     const int tid = threadIdx.x;
     const int gtid = blockIdx.x * blockDim.x + tid;
     const int gstride = gridDim.x * blockDim.x;
+    pdl_wait();
     const uint32_t seq = ld_relaxed_gpu(epoch) + 1u;
     const uint32_t slot = seq & 1u;
     char *send_raw = send_base + (long long)slot * slot_bytes;
@@ -292,6 +323,7 @@ __global__ void __launch_bounds__(512) tmr_allgather_multicta_kernel(
     }
     __syncthreads();
 
+    pdl_trigger();
     const int peer = 1 - rank;
     if (is_leader_cta) {
         if (tid < n_hca) {
@@ -489,7 +521,7 @@ extern "C" int tmr_bf16_allreduce_launch(
     (void)cudaGetLastError();
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (blocks <= 1) {
-        tmr_bf16_allreduce_1cta_kernel<<<1, threads, 0, stream>>>(
+        launch_pdl(1, threads, stream, tmr_bf16_allreduce_1cta_kernel, 
             reinterpret_cast<const uint4 *>(in_ptr),
             reinterpret_cast<uint4 *>(out_ptr),
             n_packs, nbytes,
@@ -502,7 +534,7 @@ extern "C" int tmr_bf16_allreduce_launch(
             reinterpret_cast<uint32_t *>(poison_ptr),
             spin_limit, rank, slots, flag_stride, n_hca);
     } else {
-        tmr_bf16_allreduce_multicta_kernel<<<blocks, threads, 0, stream>>>(
+        launch_pdl(blocks, threads, stream, tmr_bf16_allreduce_multicta_kernel, 
             reinterpret_cast<const uint4 *>(in_ptr),
             reinterpret_cast<uint4 *>(out_ptr),
             n_packs, nbytes,
@@ -528,7 +560,7 @@ extern "C" int tmr_allgather_launch(
 {
     (void)cudaGetLastError();
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    tmr_allgather_multicta_kernel<<<blocks <= 1 ? 1 : blocks, threads, 0, stream>>>(
+    launch_pdl(blocks <= 1 ? 1 : blocks, threads, stream, tmr_allgather_multicta_kernel, 
         reinterpret_cast<const char *>(in_ptr),
         reinterpret_cast<char *>(out_ptr),
         nbytes,
@@ -566,7 +598,7 @@ extern "C" int tmr_bf16_allreduce_pipelined_launch(
 {
     (void)cudaGetLastError();
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    tmr_bf16_allreduce_pipelined_kernel<<<blocks, threads, 0, stream>>>(
+    launch_pdl(blocks, threads, stream, tmr_bf16_allreduce_pipelined_kernel, 
         reinterpret_cast<const uint4 *>(in_ptr),
         reinterpret_cast<uint4 *>(out_ptr),
         total_packs, chunk_packs,
