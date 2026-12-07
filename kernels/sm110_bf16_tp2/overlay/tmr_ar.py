@@ -4,7 +4,8 @@ import torch
 import torch.distributed as dist
 
 TMR_NET_PATH = "/opt/tmr/libnccl-net-tmr.so"
-TMR_AR_PATH = "/data/work/qwen4-bf16/tmr_bf16_allreduce.so"
+_OVERLAY_DIR = os.environ.get("QWEN4_BF16_OVERLAY_DIR", "/opt/qwen4-bf16/overlay")
+TMR_AR_PATH = os.path.join(_OVERLAY_DIR, "tmr_bf16_allreduce.so")
 
 _STATE = None
 

@@ -143,7 +143,19 @@ func ComputeMemoryBudget(target string, totalDeviceBytes int64, contextLength in
 	kvBytes := linearStateBytes + fullKVBytes
 	required := weightsBytes + draftBytes + runtimeOverhead + kvBytes + headroom
 
+	// Scale SGLang --mem-fraction-static smoothly with contextLength so 3M uses maxUtil (0.825)
+	// and smaller contexts reserve proportionally less unified memory (floor 0.62 above ~57 GiB TP=2 weights).
+	maxUtil := gpuUtil
 	if totalDeviceBytes > 0 {
+		// In SGLang, mem_fraction_static covers per-rank weights + replicated draft + KV pool + Mamba state.
+		staticTargetBytes := weightsBytes + draftBytes + linearStateBytes + fullKVBytes + (4 << 30)
+		neededUtil := float64(staticTargetBytes) / float64(totalDeviceBytes)
+		if neededUtil < 0.62 {
+			neededUtil = 0.62
+		}
+		if neededUtil < maxUtil {
+			gpuUtil = neededUtil
+		}
 		maxAllowedUtil := float64(totalDeviceBytes-sysSafety) / float64(totalDeviceBytes)
 		if maxAllowedUtil < gpuUtil && maxAllowedUtil > 0.50 {
 			gpuUtil = maxAllowedUtil
@@ -278,7 +290,7 @@ func classifyConflicts(status HostProcessStatus) classifiedConflicts {
 		if trimmed == "" || isInfrastructureService(lower) {
 			continue
 		}
-		if lower == strings.ToLower(config.DefaultServiceName) {
+		if lower == strings.ToLower(config.DefaultServiceName) || lower == strings.ToLower(config.WorkerServiceName) {
 			existing[trimmed] = struct{}{}
 			continue
 		}

@@ -126,8 +126,9 @@ func (s *Server) Close() {
 }
 
 type ownershipBackfillTarget struct {
-	serial string
-	userID string
+	serial    string
+	serviceID string
+	userID    string
 }
 
 // startOwnershipBackfill re-registers persisted deployments and preserved-data
@@ -137,26 +138,32 @@ func (s *Server) startOwnershipBackfill() {
 	s.mu.RLock()
 	seen := map[string]struct{}{}
 	var targets []ownershipBackfillTarget
-	addTarget := func(serial, userID string) {
+	addTarget := func(serial, serviceID, userID string) {
 		serial = strings.TrimSpace(serial)
+		serviceID = strings.TrimSpace(serviceID)
 		userID = strings.TrimSpace(userID)
+		if serviceID == "" {
+			serviceID = config.DefaultServiceName
+		}
 		if serial == "" || userID == "" {
 			return
 		}
-		key := userID + ":" + serial
+		key := userID + ":" + serial + ":" + serviceID
 		if _, ok := seen[key]; ok {
 			return
 		}
 		seen[key] = struct{}{}
-		targets = append(targets, ownershipBackfillTarget{serial: serial, userID: userID})
+		targets = append(targets, ownershipBackfillTarget{serial: serial, serviceID: serviceID, userID: userID})
 	}
 	for _, rec := range s.records {
 		if rec.Status == "succeeded" || rec.Status == "stopped" {
-			addTarget(rec.SerialNumber, rec.UserID)
+			for rank, serial := range recordSerials(*rec) {
+				addTarget(serial, serviceIDForRank(rank), rec.UserID)
+			}
 		}
 	}
 	for _, entry := range s.preservedData {
-		addTarget(entry.SerialNumber, entry.UserID)
+		addTarget(entry.SerialNumber, entry.ServiceID, entry.UserID)
 	}
 	s.mu.RUnlock()
 
@@ -174,7 +181,7 @@ func (s *Server) startOwnershipBackfill() {
 				if bgCtx.Err() != nil {
 					return
 				}
-				if err := s.registerServiceOwnership(bgCtx, target.serial, target.userID); err == nil {
+				if err := s.registerServiceOwnershipForService(bgCtx, target.serial, target.serviceID, target.userID); err == nil {
 					break
 				}
 				if attempt == 2 {
@@ -332,6 +339,7 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 		Package:                config.PackageID,
 		Name:                   config.PublicServiceName,
 		Model: ModelDescriptor{
+			Optical:            modelOpticalRequirements,
 			Name:               config.PublicServiceName,
 			TaskType:           "chat",
 			InputMode:          "multimodal",
@@ -343,8 +351,21 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 			MaxConcurrency:     config.MaxConcurrency,
 			NetworkDrivePath:   config.NetworkDriveDisplay,
 			ReuseAcrossDevices: true,
+			RequiredDevices:    config.RequiredDeviceCount,
 		},
 		Parameters: []ParameterDescriptor{
+			{
+				ID:          "concurrency",
+				Label:       "最大并发数",
+				Type:        "integer",
+				Unit:        "路",
+				Default:     config.DefaultConcurrency,
+				Min:         config.MinConcurrency,
+				Max:         config.MaxConcurrency,
+				Step:        1,
+				Fixed:       false,
+				Description: "支持 1–16 路并发（默认 16 路），双机共享 KV 池",
+			},
 			{
 				ID:          "contextLength",
 				Label:       "上下文长度",
@@ -355,7 +376,7 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 				Max:         config.MaxContextLength,
 				Step:        config.ContextLengthStep,
 				Fixed:       false,
-				Description: "支持 32K–256K 原生上下文，默认 128K（1024 tokens 步长）",
+				Description: "支持 16K–3M 上下文，默认 128K（1024 tokens 步长）",
 			},
 			{
 				ID:      "modelProvider",
@@ -369,11 +390,13 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 				},
 			},
 		},
-		SupportedDevices: []string{"AGX Orin 64GB (JetPack 6)", "AGX Orin 64GB (JetPack 7)", "AGX Thor (T5000 / Dev / T4000)"},
+		SupportedDevices: []string{"T5000"},
 		Capabilities: map[string]bool{
 			"customContextLength":      true,
-			"customConcurrency":        false,
+			"customConcurrency":        true,
 			"descriptorParameters":     true,
+			"multiMachine":             true,
+			"imageInput":               true,
 			"prebuiltImages":           true,
 			"networkDriveReuse":        true,
 			"unifiedProgress":          true,
@@ -404,12 +427,12 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 		},
 		Modes: []ModeDescriptor{
 			{
-				ID:          "custom",
-				Title:       "标准部署配置",
+				ID:          string(config.ModeFixed),
+				Title:       "双机吞吐优化模式",
 				MaxNumSeqs:  config.MaxConcurrency,
-				Description: "最大 8 路并发共享 KV 池，支持 32K–256K 上下文、图文多模态输入与思考/工具调用。",
-				Pros:        []string{"按硬件自动选择专属优化运行环境与量化权重", "支持文本与图像多模态输入"},
-				Cons:        []string{"单设备最高受统一内存与上下文 KV 容量约束"},
+				Description: "双台 AGX Thor 128GB 通过 4 路光口建立 TP=2 张量并行，最大 16 路并发，支持 16K–3M 上下文、DFlash2 投机采样与图文多模态输入。",
+				Pros:        []string{"双机 TP=2 分片加载全精度 BF16 权重与 4 路光口 RoCE/TCP 协同", "内置 SM110a 定制内核与 DFlash2 投机解码", "支持文本、思考、工具调用与图像多模态输入"},
+				Cons:        []string{"需要 2 台直连 4 路光口的 AGX Thor 128GB 算力舱"},
 				Image:       defaultRT.Image,
 			},
 		},
@@ -481,6 +504,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			SerialNumber: h.SerialNumber,
 			Name:         h.Name,
 			Model:        h.Model,
+			TwModel:      h.TwModel,
 			L4TVersion:   h.L4TVersion,
 			Platform:     h.Platform,
 			Target:       target,
@@ -502,7 +526,7 @@ func (s *Server) hasReadyOrPreservedDeployment(userID, serial string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, r := range s.records {
-		if r.UserID == userID && r.SerialNumber == serial && (r.Status == "succeeded" || r.Status == "stopped") {
+		if r.UserID == userID && recordUsesSerial(r, serial) && (r.Status == "succeeded" || r.Status == "stopped") {
 			return true
 		}
 	}
@@ -700,6 +724,15 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		if len(serials) == 1 {
+			if pairSerials := s.recoverPairSerialsForUser(userID, serials[0]); len(pairSerials) == config.RequiredDeviceCount {
+				serials = pairSerials
+			}
+		}
+		if len(serials) != config.RequiredDeviceCount {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("本模型需要选择 %d 台 AGX Thor 算力舱进行双机 TP=2 部署，当前选择了 %d 台", config.RequiredDeviceCount, len(serials)))
+			return
+		}
 		autoStart := effectiveAutoStartValue(req.AutoStart)
 		approvedSet := make(map[string]bool, len(req.ProtectedProcessIDs))
 		for _, pid := range req.ProtectedProcessIDs {
@@ -843,10 +876,10 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		for _, item := range checked {
 			for _, rec := range s.records {
-				if rec.UserID == userID && rec.SerialNumber == item.host.SerialNumber && isRecordActive(rec.Status) {
+				if rec.UserID == userID && recordUsesSerial(rec, item.host.SerialNumber) && isRecordActive(rec.Status) {
 					s.mu.Unlock()
 					writeJSON(w, http.StatusConflict, map[string]any{
-						"error":        "该算力舱已有部署任务正在运行，请等待完成后再操作",
+						"error":        fmt.Sprintf("算力舱 %s 已有部署任务正在运行，请等待完成后再操作", item.host.Name),
 						"deploymentId": rec.ID,
 					})
 					return
@@ -854,76 +887,73 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		var outRecords []*DeploymentRecord
-		for _, item := range checked {
-			rt := s.manifests.Runtimes.Targets[item.target]
-			rec := s.reusableRecordLocked(userID, item.host.SerialNumber)
-			if rec == nil {
-				id, idErr := newRandomID()
-				if idErr != nil {
-					s.mu.Unlock()
-					writeError(w, http.StatusInternalServerError, idErr)
-					return
-				}
-				rec = &DeploymentRecord{ID: id}
-				s.records[id] = rec
+		primary := checked[0]
+		secondary := checked[1]
+		rt := s.manifests.Runtimes.Targets[primary.target]
+		rec := s.reusablePairRecordLocked(userID, serials)
+		if rec == nil {
+			id, idErr := newRandomID()
+			if idErr != nil {
+				s.mu.Unlock()
+				writeError(w, http.StatusInternalServerError, idErr)
+				return
 			}
-			now := time.Now().UTC()
-			*rec = DeploymentRecord{
-				ID:                   rec.ID,
-				ModelName:            config.PublicServiceName,
-				ModelVersion:         config.Version,
-				ModelID:              config.PublicModelID,
-				APIKey:               config.DefaultAPIKey,
-				SerialNumber:         item.host.SerialNumber,
-				DeviceName:           item.host.Name,
-				DeviceModel:          item.host.Model,
-				RuntimeProfile:       item.target,
-				Mode:                 "custom",
-				MaxNumSeqs:           config.MaxConcurrency,
-				Concurrency:          config.MaxConcurrency,
-				ContextLength:        settings.ContextLength,
-				ModelProvider:        settings.ModelProvider,
-				Parameters:           map[string]any{"contextLength": settings.ContextLength, "modelProvider": settings.ModelProvider},
-				EstimatedMemoryBytes: item.assessment.Budget.RequiredBytes,
-				RemainingMemoryBytes: maxInt64(0, item.assessment.ProjectedAvailableBytes-item.assessment.Budget.RequiredBytes),
-				MaxConcurrency:       config.MaxConcurrency,
-				Image:                rt.Image,
-				Status:               "queued",
-				Stage:                "queued",
-				Message:              "等待准备模型制品与运行环境",
-				StartedAt:            now,
-				Progress:             0,
-				PhaseProgress:        0,
-				Accessible:           false,
-				AutoStart:            boolPtr(autoStart),
-				Logs:                 []DeploymentLog{{Timestamp: now, Message: "部署任务已受理，正在排队准备制品"}},
-				StopExisting:         req.StopExisting,
-				StopProtected:        req.StopProtected,
-				ProtectedProcessIDs:  append([]string(nil), req.ProtectedProcessIDs...),
-				UserID:               userID,
-			}
-			outRecords = append(outRecords, rec)
+			rec = &DeploymentRecord{ID: id}
+			s.records[id] = rec
+		}
+		estMem := maxInt64(primary.assessment.Budget.RequiredBytes, secondary.assessment.Budget.RequiredBytes)
+		rem0 := maxInt64(0, primary.assessment.ProjectedAvailableBytes-primary.assessment.Budget.RequiredBytes)
+		rem1 := maxInt64(0, secondary.assessment.ProjectedAvailableBytes-secondary.assessment.Budget.RequiredBytes)
+		remMem := rem0
+		if rem1 < remMem {
+			remMem = rem1
+		}
+		now := time.Now().UTC()
+		*rec = DeploymentRecord{
+			ID:                   rec.ID,
+			ModelName:            config.PublicServiceName,
+			ModelVersion:         config.Version,
+			ModelID:              config.PublicModelID,
+			APIKey:               config.DefaultAPIKey,
+			SerialNumber:         primary.host.SerialNumber,
+			SerialNumbers:        append([]string(nil), serials...),
+			DeviceName:           primary.host.Name + " + " + secondary.host.Name,
+			DeviceModel:          "T5000 x 2",
+			RuntimeProfile:       primary.target,
+			Mode:                 string(config.ModeFixed),
+			MaxNumSeqs:           settings.Concurrency,
+			Concurrency:          settings.Concurrency,
+			ContextLength:        settings.ContextLength,
+			ModelProvider:        settings.ModelProvider,
+			Parameters:           map[string]any{"contextLength": settings.ContextLength, "concurrency": settings.Concurrency, "modelProvider": settings.ModelProvider},
+			EstimatedMemoryBytes: estMem,
+			RemainingMemoryBytes: remMem,
+			MaxConcurrency:       config.MaxConcurrency,
+			Image:                rt.Image,
+			Status:               "queued",
+			Stage:                "queued",
+			Message:              "等待准备双机模型制品与运行环境",
+			StartedAt:            now,
+			Progress:             0,
+			PhaseProgress:        0,
+			Accessible:           false,
+			AutoStart:            boolPtr(autoStart),
+			Logs:                 []DeploymentLog{{Timestamp: now, Message: "双机 TP=2 部署任务已受理，正在排队准备制品"}},
+			StopExisting:         req.StopExisting,
+			StopProtected:        req.StopProtected,
+			ProtectedProcessIDs:  append([]string(nil), req.ProtectedProcessIDs...),
+			UserID:               userID,
 		}
 		if err := s.flushLocked(); err != nil {
 			s.mu.Unlock()
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		respRecords := make([]DeploymentRecord, len(outRecords))
-		for i, r := range outRecords {
-			respRecords[i] = cloneRecord(r)
-		}
+		respRec := cloneRecord(rec)
 		s.mu.Unlock()
 
-		for _, r := range respRecords {
-			go s.runDeploymentWorker(r.ID)
-		}
-		if len(respRecords) == 1 {
-			writeJSON(w, http.StatusAccepted, respRecords[0])
-		} else {
-			writeJSON(w, http.StatusAccepted, map[string]any{"records": respRecords})
-		}
+		go s.runDeploymentWorker(respRec.ID)
+		writeJSON(w, http.StatusAccepted, respRec)
 
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1031,7 +1061,7 @@ func (s *Server) handleDeleteDeployment(w http.ResponseWriter, r *http.Request, 
 	}
 	cancel := s.cancelFuncs[id]
 	doneCh := s.workerDone[id]
-	serial := rec.SerialNumber
+	serials := recordSerials(*rec)
 	target := rec.RuntimeProfile
 	status := rec.Status
 	s.mu.Unlock()
@@ -1049,25 +1079,26 @@ func (s *Server) handleDeleteDeployment(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if deleteData {
-		resp, reqErr := s.doJSON(r.Context(), http.MethodDelete, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/"+url.PathEscape(config.DefaultServiceName)), nil, userID)
-		if reqErr != nil {
-			writeError(w, http.StatusBadGateway, fmt.Errorf("清理算力舱服务与持久化数据失败: %w", reqErr))
-			return
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lowerBody := strings.ToLower(string(body))
-			if !strings.Contains(lowerBody, "not found") && !strings.Contains(lowerBody, "not_found") {
-				writeError(w, http.StatusBadGateway, fmt.Errorf("清理算力舱服务与持久化数据失败: %s", hostResponseError(resp.Status, body)))
+		for rank, serial := range serials {
+			serviceID := serviceIDForRank(rank)
+			resp, reqErr := s.doJSON(r.Context(), http.MethodDelete, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/"+url.PathEscape(serviceID)), nil, userID)
+			if reqErr != nil {
+				writeError(w, http.StatusBadGateway, fmt.Errorf("清理算力舱 %s 服务与持久化数据失败: %w", serial, reqErr))
 				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				lowerBody := strings.ToLower(string(body))
+				if !strings.Contains(lowerBody, "not found") && !strings.Contains(lowerBody, "not_found") {
+					writeError(w, http.StatusBadGateway, fmt.Errorf("清理算力舱 %s 服务与持久化数据失败: %s", serial, hostResponseError(resp.Status, body)))
+					return
+				}
 			}
 		}
 	} else if status == "succeeded" || status == "starting" {
 		if err := s.requireSelectiveProcessStop(r.Context(), userID); err == nil {
-			_ = s.postHostJSONWithClient(r.Context(), s.stopClient, "/devices/"+url.PathEscape(serial)+"/process/stop", ProcessStopRequest{
-				PackageIDs: []string{config.DefaultServiceName},
-			}, userID, nil)
+			_ = s.stopPairServices(r.Context(), serials, userID)
 		}
 	}
 
@@ -1075,16 +1106,18 @@ func (s *Server) handleDeleteDeployment(w http.ResponseWriter, r *http.Request, 
 	delete(s.records, id)
 	delete(s.cancelFuncs, id)
 	delete(s.workerDone, id)
-	pKey := preservedKey(userID, serial)
-	if deleteData {
-		delete(s.preservedData, pKey)
-	} else {
-		s.preservedData[pKey] = preservedDataEntry{
-			UserID:       userID,
-			SerialNumber: serial,
-			Target:       target,
-			ServiceID:    config.DefaultServiceName,
-			PreservedAt:  time.Now().UTC(),
+	for rank, serial := range serials {
+		pKey := preservedKey(userID, serial)
+		if deleteData {
+			delete(s.preservedData, pKey)
+		} else {
+			s.preservedData[pKey] = preservedDataEntry{
+				UserID:       userID,
+				SerialNumber: serial,
+				Target:       target,
+				ServiceID:    serviceIDForRank(rank),
+				PreservedAt:  time.Now().UTC(),
+			}
 		}
 	}
 	if err := s.flushLocked(); err != nil {
@@ -1156,6 +1189,7 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request, i
 
 	settings, err := NormalizeDeployRequest(deployRequest{
 		ContextLength: &cp.ContextLength,
+		Concurrency:   intPtrIfPositive(cp.Concurrency),
 		ModelProvider: cp.ModelProvider,
 		Parameters:    cp.Parameters,
 	})
@@ -1163,18 +1197,27 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request, i
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	host, target, err := s.resolveHostDeviceAndTarget(r.Context(), userID, cp.SerialNumber)
-	if err != nil {
-		writeError(w, http.StatusConflict, err)
+	serials := recordSerials(cp)
+	if len(serials) != config.RequiredDeviceCount {
+		writeError(w, http.StatusConflict, fmt.Errorf("双机部署需要 %d 台算力舱，当前记录为 %d 台", config.RequiredDeviceCount, len(serials)))
 		return
 	}
-	if !host.Online {
-		writeError(w, http.StatusConflict, fmt.Errorf("算力舱 %s 当前离线", host.Name))
-		return
-	}
-	if err := s.manifests.ValidateTargetLocked(target); err != nil {
-		writeError(w, http.StatusConflict, err)
-		return
+	var target string
+	for _, serial := range serials {
+		host, devTarget, resolveErr := s.resolveHostDeviceAndTarget(r.Context(), userID, serial)
+		if resolveErr != nil {
+			writeError(w, http.StatusConflict, resolveErr)
+			return
+		}
+		if !host.Online {
+			writeError(w, http.StatusConflict, fmt.Errorf("算力舱 %s 当前离线", host.Name))
+			return
+		}
+		if err := s.manifests.ValidateTargetLocked(devTarget); err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		target = devTarget
 	}
 
 	s.mu.Lock()
@@ -1187,8 +1230,10 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request, i
 	now := time.Now().UTC()
 	rec.RuntimeProfile = target
 	rec.ContextLength = settings.ContextLength
+	rec.Concurrency = settings.Concurrency
+	rec.MaxNumSeqs = settings.Concurrency
 	rec.ModelProvider = settings.ModelProvider
-	rec.Parameters = map[string]any{"contextLength": settings.ContextLength, "modelProvider": settings.ModelProvider}
+	rec.Parameters = map[string]any{"contextLength": settings.ContextLength, "concurrency": settings.Concurrency, "modelProvider": settings.ModelProvider}
 	rec.Status = "queued"
 	rec.Stage = "queued"
 	rec.Message = "重试部署（保留已下载与断点文件）"
@@ -1228,17 +1273,15 @@ func (s *Server) handleStopDeployment(w http.ResponseWriter, r *http.Request, id
 		writeError(w, http.StatusConflict, errors.New("只有已部署或已停止的实例可执行停止"))
 		return
 	}
-	serial := rec.SerialNumber
+	serials := recordSerials(*rec)
 	s.mu.RUnlock()
 
 	if err := s.requireSelectiveProcessStop(r.Context(), userID); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	if err := s.postHostJSONWithClient(r.Context(), s.stopClient, "/devices/"+url.PathEscape(serial)+"/process/stop", ProcessStopRequest{
-		PackageIDs: []string{config.DefaultServiceName},
-	}, userID, nil); err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Errorf("停止模型服务失败: %w", err))
+	if err := s.stopPairServices(r.Context(), serials, userID); err != nil {
+		writeError(w, http.StatusBadGateway, fmt.Errorf("停止双机模型服务失败: %w", err))
 		return
 	}
 
@@ -1301,6 +1344,7 @@ func (s *Server) handleStartDeployment(w http.ResponseWriter, r *http.Request, i
 
 	settings, err := NormalizeDeployRequest(deployRequest{
 		ContextLength: &cp.ContextLength,
+		Concurrency:   intPtrIfPositive(cp.Concurrency),
 		ModelProvider: cp.ModelProvider,
 		Parameters:    cp.Parameters,
 	})
@@ -1308,29 +1352,9 @@ func (s *Server) handleStartDeployment(w http.ResponseWriter, r *http.Request, i
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	host, target, err := s.resolveHostDeviceAndTarget(r.Context(), userID, cp.SerialNumber)
-	if err != nil || !host.Online {
-		writeError(w, http.StatusConflict, errors.New("算力舱当前离线或不再受支持"))
-		return
-	}
-	res, err := s.fetchDeviceResources(r.Context(), cp.SerialNumber, userID)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err)
-		return
-	}
-	proc, err := s.fetchProcessStatus(r.Context(), cp.SerialNumber, userID)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err)
-		return
-	}
-
-	assessment := assessMemoryAndProcesses(target, res, proc, settings.ContextLength, s.manifests)
-	if assessment.memoryUnavailableWithoutModelStops() {
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"insufficientMemory":   true,
-			"requiresConfirmation": false,
-			"error":                assessment.insufficientMemoryMessage(),
-		})
+	serials := recordSerials(cp)
+	if len(serials) != config.RequiredDeviceCount {
+		writeError(w, http.StatusConflict, fmt.Errorf("双机启动需要 %d 台算力舱，当前记录为 %d 台", config.RequiredDeviceCount, len(serials)))
 		return
 	}
 
@@ -1340,30 +1364,73 @@ func (s *Server) handleStartDeployment(w http.ResponseWriter, r *http.Request, i
 			approved[strings.TrimSpace(pid)] = true
 		}
 	}
+
+	var target string
+	var blockingIDs []string
+	var blockReasons []string
+	var existingReasons []string
 	approvalMismatch := false
-	for _, pid := range assessment.ProtectedStopIDs {
-		if !req.StopProtected || !approved[pid] {
-			approvalMismatch = true
+
+	for _, serial := range serials {
+		host, devTarget, resolveErr := s.resolveHostDeviceAndTarget(r.Context(), userID, serial)
+		if resolveErr != nil || !host.Online {
+			writeError(w, http.StatusConflict, fmt.Errorf("算力舱 %s 当前离线或不再受支持", serial))
+			return
+		}
+		target = devTarget
+		res, resErr := s.fetchDeviceResources(r.Context(), serial, userID)
+		if resErr != nil {
+			writeError(w, http.StatusBadGateway, resErr)
+			return
+		}
+		proc, procErr := s.fetchProcessStatus(r.Context(), serial, userID)
+		if procErr != nil {
+			writeError(w, http.StatusBadGateway, procErr)
+			return
+		}
+
+		assessment := assessMemoryAndProcesses(devTarget, res, proc, settings.ContextLength, s.manifests)
+		if assessment.totalCapacityInsufficient() || assessment.memoryUnavailableWithoutModelStops() {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"insufficientMemory":   true,
+				"requiresConfirmation": false,
+				"error":                fmt.Sprintf("%s：%s", host.Name, assessment.insufficientMemoryMessage()),
+			})
+			return
+		}
+		for _, pid := range assessment.ProtectedStopIDs {
+			blockingIDs = append(blockingIDs, pid)
+			if !req.StopProtected || !approved[pid] {
+				approvalMismatch = true
+			}
+		}
+		for _, rsn := range assessment.ProtectedStopReasons {
+			blockReasons = append(blockReasons, fmt.Sprintf("%s：%s", host.Name, rsn))
+		}
+		for _, rsn := range assessment.ExistingStopReasons {
+			existingReasons = append(existingReasons, fmt.Sprintf("%s：%s", host.Name, rsn))
 		}
 	}
-	if len(assessment.ProtectedStopIDs) > 0 && (!req.StopProtected || approvalMismatch) {
+
+	blockingIDs = dedupeAndSort(blockingIDs)
+	if len(blockingIDs) > 0 && (!req.StopProtected || approvalMismatch) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"blocked":              true,
 			"requiresConfirmation": true,
-			"requiresStop":         len(assessment.ExistingStopIDs) > 0,
+			"requiresStop":         len(existingReasons) > 0,
 			"insufficientMemory":   true,
 			"error":                "算力舱统一内存不足；请确认停止其他冲突服务后再启动。",
-			"blockReasons":         assessment.ProtectedStopReasons,
-			"protectedProcessIds":  assessment.ProtectedStopIDs,
+			"blockReasons":         blockReasons,
+			"protectedProcessIds":  blockingIDs,
 		})
 		return
 	}
-	if len(assessment.ExistingStopIDs) > 0 && !req.StopExisting {
+	if len(existingReasons) > 0 && !req.StopExisting {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"requiresConfirmation": true,
 			"requiresStop":         true,
 			"error":                "检测到同类服务实例，请确认停止后再启动。",
-			"reasons":              assessment.ExistingStopReasons,
+			"reasons":              existingReasons,
 		})
 		return
 	}
@@ -1465,6 +1532,7 @@ func (s *Server) runDeploymentWorker(id string) {
 
 	settings, err := NormalizeDeployRequest(deployRequest{
 		ContextLength: &recordVal.ContextLength,
+		Concurrency:   intPtrIfPositive(recordVal.Concurrency),
 		ModelProvider: recordVal.ModelProvider,
 		Parameters:    recordVal.Parameters,
 	})
@@ -1473,14 +1541,42 @@ func (s *Server) runDeploymentWorker(id string) {
 		return
 	}
 
-	host, target, err := s.resolveHostDeviceAndTarget(ctx, recordVal.UserID, recordVal.SerialNumber)
-	if err != nil {
-		s.failDeployment(id, err.Error())
+	serials := recordSerials(recordVal)
+	if len(serials) != config.RequiredDeviceCount {
+		s.failDeployment(id, fmt.Sprintf("双机 TP=2 部署需要 %d 台 AGX Thor 算力舱，当前为 %d 台", config.RequiredDeviceCount, len(serials)))
 		return
 	}
-	if !host.Online || !validLANIP(host.IP) {
-		s.failDeployment(id, "算力舱离线或未上报有效私网 IP")
-		return
+
+	devices := make([]Device, len(serials))
+	var target string
+	for rank, serial := range serials {
+		host, devTarget, resolveErr := s.resolveHostDeviceAndTarget(ctx, recordVal.UserID, serial)
+		if resolveErr != nil {
+			s.failDeployment(id, resolveErr.Error())
+			return
+		}
+		if !host.Online || !validLANIP(host.IP) {
+			s.failDeployment(id, fmt.Sprintf("算力舱 %s 离线或未上报有效私网 IP", host.Name))
+			return
+		}
+		if err := s.manifests.ValidateTargetLocked(devTarget); err != nil {
+			s.failDeployment(id, err.Error())
+			return
+		}
+		target = devTarget
+		devices[rank] = Device{
+			SerialNumber: host.SerialNumber,
+			Name:         host.Name,
+			Model:        host.Model,
+			TwModel:      host.TwModel,
+			L4TVersion:   host.L4TVersion,
+			Platform:     host.Platform,
+			Target:       devTarget,
+			IP:           host.IP,
+			Port:         config.DefaultAPIPort,
+			AgentPort:    host.AgentPort,
+			Online:       host.Online,
+		}
 	}
 
 	s.updateRecord(id, func(r *DeploymentRecord) {
@@ -1488,38 +1584,45 @@ func (s *Server) runDeploymentWorker(id string) {
 			r.Status = "deploying"
 		}
 		r.Stage = "checking"
-		r.Message = "核对模型快照与运行环境状态"
+		r.Message = "核对双机模型快照与运行环境状态"
 		r.Progress = progressCheckStart
 		r.RuntimeProfile = target
 	})
 
-	modelRoot, cacheDir, err := s.prepareTargetArtifacts(ctx, recordVal, target, settings)
+	modelRoots, cacheDir, err := s.preparePairArtifacts(ctx, recordVal, target, settings, devices)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
-		s.failDeployment(id, "准备模型或运行环境失败: "+err.Error())
+		s.failDeployment(id, "准备双机模型或运行环境失败: "+err.Error())
 		return
 	}
 
 	rt := s.manifests.Runtimes.Targets[target]
 	groups := s.manifests.GroupsForTarget(target)
 
-	if err := s.registerServiceOwnership(ctx, recordVal.SerialNumber, recordVal.UserID); err != nil {
+	if err := s.registerServiceOwnershipForService(ctx, devices[1].SerialNumber, config.WorkerServiceName, recordVal.UserID); err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
-		s.failDeployment(id, "登记模型服务归属失败: "+err.Error())
+		s.failDeployment(id, "登记 Rank 1 工作服务归属失败: "+err.Error())
+		return
+	}
+	if err := s.registerServiceOwnershipForService(ctx, devices[0].SerialNumber, config.DefaultServiceName, recordVal.UserID); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		s.failDeployment(id, "登记 Rank 0 主服务归属失败: "+err.Error())
 		return
 	}
 
+	apiURL := fmt.Sprintf("http://%s:%d/v1", devices[0].IP, config.DefaultAPIPort)
 	if !effectiveAutoStartValue(recordVal.AutoStart) {
-		apiURL := fmt.Sprintf("http://%s:%d/v1", host.IP, config.DefaultAPIPort)
 		s.updateRecord(id, func(r *DeploymentRecord) {
 			now := time.Now().UTC()
 			r.Status = "stopped"
 			r.Stage = "stopped"
-			r.Message = "模型已下载部署完成（未启动）"
+			r.Message = "双机模型与运行环境已下载部署完成（未启动）"
 			r.Progress = 100
 			r.PhaseProgress = 100
 			r.Estimated = false
@@ -1528,12 +1631,30 @@ func (s *Server) runDeploymentWorker(id string) {
 			r.Error = ""
 			r.FinishedAt = now
 			r.ElapsedSeconds = now.Sub(r.StartedAt).Seconds()
-			r.Logs = append(r.Logs, DeploymentLog{Timestamp: now, Message: "模型权重与运行环境已就绪，保持已停止状态"})
+			r.Logs = append(r.Logs, DeploymentLog{Timestamp: now, Message: "双机模型权重与运行环境已就绪，保持已停止状态"})
 		})
 		return
 	}
 
-	assessment, err := s.switchResourcesBeforeStart(ctx, recordVal, target, settings)
+	opticalNet, err := s.prepareOpticalNetwork(ctx, devices, recordVal.UserID, func(msg string) {
+		s.updateRecord(id, func(r *DeploymentRecord) {
+			r.Message = msg
+			r.Logs = append(r.Logs, DeploymentLog{Timestamp: time.Now().UTC(), Message: msg})
+		})
+	})
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		s.failDeployment(id, err.Error())
+		return
+	}
+	s.updateRecord(id, func(r *DeploymentRecord) {
+		netCopy := opticalNet
+		r.OpticalNetwork = &netCopy
+	})
+
+	assessments, err := s.switchPairResourcesBeforeStart(ctx, recordVal, target, settings, devices)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
@@ -1542,22 +1663,26 @@ func (s *Server) runDeploymentWorker(id string) {
 		return
 	}
 
-	compose, err := BuildInferenceCompose(target, rt, groups, modelRoot, cacheDir, settings, assessment.Budget)
+	workerCompose, err := BuildTP2InferenceCompose(1, opticalNet, target, rt, groups, modelRoots[1], cacheDir, settings, assessments[1].Budget)
 	if err != nil {
-		s.failDeployment(id, "生成服务编排失败: "+err.Error())
+		s.failDeployment(id, "生成 Rank 1 服务编排失败: "+err.Error())
+		return
+	}
+	primaryCompose, err := BuildTP2InferenceCompose(0, opticalNet, target, rt, groups, modelRoots[0], cacheDir, settings, assessments[0].Budget)
+	if err != nil {
+		s.failDeployment(id, "生成 Rank 0 服务编排失败: "+err.Error())
 		return
 	}
 
-	if err := s.deployAndWaitHealthy(ctx, recordVal, compose); err != nil {
+	if err := s.deployPairAndWaitHealthy(ctx, recordVal, devices, primaryCompose, workerCompose); err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
-		s.failDeployment(id, "模型服务启动失败: "+err.Error())
+		s.failDeployment(id, "双机模型服务启动失败: "+err.Error())
 		return
 	}
 
-	apiURL := fmt.Sprintf("http://%s:%d/v1", host.IP, config.DefaultAPIPort)
-	s.completeDeployment(id, apiURL, assessment)
+	s.completeDeployment(id, apiURL, assessments[0])
 }
 
 func (s *Server) completeDeployment(id, apiURL string, assessment memoryAssessment) {
@@ -1633,7 +1758,7 @@ func (s *Server) updateRecord(id string, fn func(*DeploymentRecord)) {
 func (s *Server) reusableRecordLocked(userID, serial string) *DeploymentRecord {
 	var best *DeploymentRecord
 	for _, r := range s.records {
-		if r.UserID != userID || r.SerialNumber != serial {
+		if r.UserID != userID || !recordUsesSerial(r, serial) {
 			continue
 		}
 		if r.Status != "succeeded" && r.Status != "stopped" {
@@ -1647,6 +1772,95 @@ func (s *Server) reusableRecordLocked(userID, serial string) *DeploymentRecord {
 		}
 	}
 	return best
+}
+
+func (s *Server) reusablePairRecordLocked(userID string, serials []string) *DeploymentRecord {
+	var best *DeploymentRecord
+	for _, r := range s.records {
+		if r.UserID != userID || !sameSerialList(recordSerials(*r), serials) {
+			continue
+		}
+		if r.Status != "succeeded" && r.Status != "stopped" {
+			continue
+		}
+		if _, running := s.cancelFuncs[r.ID]; running {
+			continue
+		}
+		if best == nil || r.StartedAt.After(best.StartedAt) {
+			best = r
+		}
+	}
+	return best
+}
+
+func (s *Server) recoverPairSerialsForUser(userID, serial string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var best *DeploymentRecord
+	for _, r := range s.records {
+		if r.UserID != userID || len(r.SerialNumbers) != config.RequiredDeviceCount || !recordUsesSerial(r, serial) {
+			continue
+		}
+		if best == nil || r.StartedAt.After(best.StartedAt) {
+			best = r
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return append([]string(nil), best.SerialNumbers...)
+}
+
+func recordSerials(rec DeploymentRecord) []string {
+	if len(rec.SerialNumbers) > 0 {
+		return append([]string(nil), rec.SerialNumbers...)
+	}
+	if strings.TrimSpace(rec.SerialNumber) != "" {
+		return []string{strings.TrimSpace(rec.SerialNumber)}
+	}
+	return nil
+}
+
+func recordUsesSerial(rec *DeploymentRecord, serial string) bool {
+	if rec == nil || strings.TrimSpace(serial) == "" {
+		return false
+	}
+	if rec.SerialNumber == serial {
+		return true
+	}
+	for _, s := range rec.SerialNumbers {
+		if s == serial {
+			return true
+		}
+	}
+	return false
+}
+
+func sameSerialList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func serviceIDForRank(rank int) string {
+	if rank == 1 {
+		return config.WorkerServiceName
+	}
+	return config.DefaultServiceName
+}
+
+func intPtrIfPositive(v int) *int {
+	if v <= 0 {
+		return nil
+	}
+	val := v
+	return &val
 }
 
 func (s *Server) resolveHostDeviceAndTarget(ctx context.Context, userID, serial string) (HostDevice, string, error) {
@@ -1729,6 +1943,15 @@ func (s *Server) flushLocked() error {
 
 func cloneRecord(r *DeploymentRecord) DeploymentRecord {
 	cp := *r
+	cp.SerialNumbers = append([]string(nil), r.SerialNumbers...)
+	if r.OpticalNetwork != nil {
+		netCopy := *r.OpticalNetwork
+		netCopy.LocalIPs[0] = append([]string(nil), r.OpticalNetwork.LocalIPs[0]...)
+		netCopy.LocalIPs[1] = append([]string(nil), r.OpticalNetwork.LocalIPs[1]...)
+		netCopy.PeerIPs[0] = append([]string(nil), r.OpticalNetwork.PeerIPs[0]...)
+		netCopy.PeerIPs[1] = append([]string(nil), r.OpticalNetwork.PeerIPs[1]...)
+		cp.OpticalNetwork = &netCopy
+	}
 	cp.Logs = append([]DeploymentLog(nil), r.Logs...)
 	cp.Files = append([]ArtifactFileProgress(nil), r.Files...)
 	cp.ProtectedProcessIDs = append([]string(nil), r.ProtectedProcessIDs...)

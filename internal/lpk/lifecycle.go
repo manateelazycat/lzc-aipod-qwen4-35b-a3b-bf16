@@ -839,6 +839,386 @@ func (s *Server) prepareTargetArtifacts(ctx context.Context, record DeploymentRe
 	return modelStatus.Root, cacheDir, nil
 }
 
+func (s *Server) preparePairArtifacts(ctx context.Context, record DeploymentRecord, target string, settings deploymentSettings, devices []Device) ([]string, string, error) {
+	if len(devices) != config.RequiredDeviceCount {
+		return nil, "", fmt.Errorf("双机部署需要 %d 台算力舱，当前为 %d 台", config.RequiredDeviceCount, len(devices))
+	}
+	rt, rtFile, err := s.manifests.RuntimeImageArtifactForTarget(target, settings.ModelProvider)
+	if err != nil {
+		return nil, "", err
+	}
+
+	statuses := make([]ArtifactStatus, len(devices))
+	artifactsList := make([]map[string][]ArtifactFile, len(devices))
+	totalBytesList := make([]int64, len(devices))
+	imageReady := make([]bool, len(devices))
+
+	checkAllDevices := func() error {
+		for i, dev := range devices {
+			st, arts, tot, stErr := s.fetchDeviceModelsStatus(ctx, dev.SerialNumber, record.UserID, target, settings.ModelProvider, true)
+			if stErr != nil {
+				return fmt.Errorf("检查算力舱 %s 模型文件失败: %w", dev.NameOrSerial(), stErr)
+			}
+			rdy, _, imgErr := s.deviceRuntimeImageReady(ctx, dev.SerialNumber, record.UserID, rt)
+			if imgErr != nil {
+				return fmt.Errorf("检查算力舱 %s 运行镜像失败: %w", dev.NameOrSerial(), imgErr)
+			}
+			statuses[i] = st
+			artifactsList[i] = arts
+			totalBytesList[i] = tot
+			imageReady[i] = rdy
+		}
+		return nil
+	}
+
+	if err := checkAllDevices(); err != nil {
+		return nil, "", err
+	}
+
+	matchedCache, cacheFile, err := s.manifests.MatchingWarmCache(target, settings.ModelProvider, rt, settings.ContextLength)
+	if err != nil {
+		return nil, "", err
+	}
+	cacheDir := BuildCacheDirectoryName(target, rt, matchedCache, settings)
+
+	allReady := matchedCache == nil
+	if allReady {
+		for i := range devices {
+			if !statuses[i].Ready || !imageReady[i] {
+				allReady = false
+				break
+			}
+		}
+	}
+	if allReady {
+		return []string{statuses[0].Root, statuses[1].Root}, cacheDir, nil
+	}
+
+	prepareLockKey := "prepare:" + record.UserID
+	unlock := s.acquireKeyedLock(ctx, prepareLockKey)
+	if unlock == nil {
+		return nil, "", ctx.Err()
+	}
+
+	if err := checkAllDevices(); err != nil {
+		unlock()
+		return nil, "", err
+	}
+
+	prepareMap := map[string][]ArtifactFile{}
+	needModelDownload := false
+	needImageDownload := false
+	for i := range devices {
+		if !statuses[i].Ready {
+			needModelDownload = true
+			for role, files := range artifactsList[i] {
+				prepareMap[role] = files
+			}
+		}
+		if !imageReady[i] {
+			needImageDownload = true
+		}
+	}
+	if needImageDownload {
+		prepareMap["runtime-image"] = []ArtifactFile{rtFile}
+	}
+	if matchedCache != nil && cacheFile != nil {
+		prepareMap["runtime-cache"] = []ArtifactFile{*cacheFile}
+	}
+
+	if len(prepareMap) > 0 && (needModelDownload || needImageDownload || (matchedCache != nil && cacheFile != nil)) {
+		s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+			rec.Stage = "downloading"
+			rec.Message = "准备并校验双机模型文件与运行归档（当前已有服务不受影响）"
+			rec.Progress = progressDownloadStart
+			rec.PhaseProgress = 0
+		})
+		if err := s.prepareAria2Artifacts(ctx, record.UserID, prepareMap, func(p ArtifactProgress) {
+			s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+				stage := "downloading"
+				if strings.EqualFold(p.Phase, "verifying") {
+					stage = "verifying"
+				}
+				rec.Stage = stage
+				if p.Message != "" {
+					rec.Message = p.Message
+				}
+				rec.PhaseProgress = clampPct(p.Progress)
+				if stage == "verifying" {
+					rec.Progress = progressVerifyStart + rec.PhaseProgress*progressVerifySpan/100
+				} else {
+					rec.Progress = progressDownloadStart + rec.PhaseProgress*progressDownloadSpan/100
+				}
+				rec.CurrentBytes = p.CurrentBytes
+				rec.TotalBytes = p.TotalBytes
+				rec.SpeedBytesPerSecond = p.SpeedBytesPerSecond
+				rec.ETASeconds = p.ETASeconds
+				rec.Estimated = p.Estimated
+				rec.CurrentFile = p.CurrentFile
+				rec.TotalFiles = p.TotalFiles
+				rec.CompletedFiles = p.CompletedFiles
+				rec.CurrentFileIndex = p.CurrentFileIndex
+				rec.Files = p.Files
+			})
+		}); err != nil {
+			unlock()
+			return nil, "", err
+		}
+	}
+	unlock()
+
+	var aggregateTransferTotal int64
+	for i := range devices {
+		if !statuses[i].Ready {
+			aggregateTransferTotal += totalBytesList[i]
+		}
+	}
+	var aggregateTransferredBase int64
+
+	driveRoot, err := networkDriveRoot(record.UserID)
+	if err != nil {
+		return nil, "", err
+	}
+
+	for i, dev := range devices {
+		if !statuses[i].Ready {
+			missingSet := map[string]bool{}
+			for _, m := range statuses[i].Missing {
+				missingSet[filepath.ToSlash(filepath.Clean(m))] = true
+			}
+			roles := make([]string, 0, len(artifactsList[i]))
+			for r := range artifactsList[i] {
+				roles = append(roles, r)
+			}
+			sort.Strings(roles)
+
+			for _, role := range roles {
+				for _, f := range artifactsList[i][role] {
+					if len(missingSet) > 0 && !missingSet[role+"/"+f.Name] && !missingSet[f.Name] {
+						aggregateTransferredBase += f.Size
+						continue
+					}
+					s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+						rec.Stage = "transferring"
+						rec.Message = fmt.Sprintf("网盘 → %s：传输模型文件 %s", dev.NameOrSerial(), f.Name)
+						rec.CurrentFile = f.Name
+						rec.TotalBytes = aggregateTransferTotal
+					})
+					base := aggregateTransferredBase
+					if err := s.uploadModelArtifact(ctx, dev.SerialNumber, record.UserID, driveRoot, role, f, func(cur, _ int64) {
+						s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+							pct := 0
+							if aggregateTransferTotal > 0 {
+								pct = clampPct(int((base + cur) * 100 / aggregateTransferTotal))
+							}
+							rec.Stage = "transferring"
+							rec.PhaseProgress = pct
+							rec.Progress = progressTransferStart + pct*progressTransferSpan/100
+							rec.CurrentBytes = base + cur
+							rec.TotalBytes = aggregateTransferTotal
+						})
+					}); err != nil {
+						return nil, "", fmt.Errorf("向 %s 传输模型文件 %s 失败: %w", dev.NameOrSerial(), f.Name, err)
+					}
+					aggregateTransferredBase += f.Size
+				}
+			}
+			st, _, _, stErr := s.fetchDeviceModelsStatus(ctx, dev.SerialNumber, record.UserID, target, settings.ModelProvider, false)
+			if stErr != nil {
+				return nil, "", stErr
+			}
+			if !st.Ready {
+				return nil, "", fmt.Errorf("算力舱 %s 模型文件传输后仍不完整: %s", dev.NameOrSerial(), strings.Join(st.Missing, ", "))
+			}
+			statuses[i] = st
+		}
+	}
+
+	var imageNeedCount int
+	for _, rdy := range imageReady {
+		if !rdy {
+			imageNeedCount++
+		}
+	}
+	imageDoneCount := 0
+	for i, dev := range devices {
+		if !imageReady[i] {
+			doneBefore := imageDoneCount
+			s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+				rec.Stage = "loading"
+				rec.Message = fmt.Sprintf("向 %s 导入算力舱运行镜像 (%d/%d)", dev.NameOrSerial(), doneBefore+1, imageNeedCount)
+				rec.Progress = progressImageLoadStart + doneBefore*progressImageLoadSpan/maxInt(1, imageNeedCount)
+				rec.PhaseProgress = clampPct(doneBefore * 100 / maxInt(1, imageNeedCount))
+			})
+			if err := s.loadRuntimeImage(ctx, dev.SerialNumber, record.UserID, rt, func(p ArtifactProgress) {
+				s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+					rec.Stage = "loading"
+					overallPhase := clampPct((doneBefore*100 + clampPct(p.Progress)) / maxInt(1, imageNeedCount))
+					rec.PhaseProgress = overallPhase
+					rec.Progress = progressImageLoadStart + overallPhase*progressImageLoadSpan/100
+					rec.CurrentFile = p.CurrentFile
+					rec.Estimated = p.Estimated
+					if p.Message != "" {
+						rec.Message = fmt.Sprintf("%s: %s", dev.NameOrSerial(), p.Message)
+					}
+				})
+			}); err != nil {
+				return nil, "", fmt.Errorf("算力舱 %s 导入运行镜像失败: %w", dev.NameOrSerial(), err)
+			}
+			imageDoneCount++
+		}
+	}
+
+	if matchedCache != nil {
+		for _, dev := range devices {
+			s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+				rec.Stage = "restoring_cache"
+				rec.Message = fmt.Sprintf("在 %s 恢复匹配 profile 的预热编译缓存", dev.NameOrSerial())
+				rec.Progress = progressCacheRestoreStart
+				rec.PhaseProgress = 0
+			})
+			if err := s.restoreWarmCache(ctx, dev.SerialNumber, record.UserID, *matchedCache); err != nil {
+				return nil, "", fmt.Errorf("在 %s 恢复预热缓存失败: %w", dev.NameOrSerial(), err)
+			}
+		}
+	}
+
+	return []string{statuses[0].Root, statuses[1].Root}, cacheDir, nil
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (s *Server) switchPairResourcesBeforeStart(ctx context.Context, record DeploymentRecord, target string, settings deploymentSettings, devices []Device) ([]memoryAssessment, error) {
+	if len(devices) != config.RequiredDeviceCount {
+		return nil, fmt.Errorf("双机部署需要 %d 台算力舱，当前为 %d 台", config.RequiredDeviceCount, len(devices))
+	}
+	serials := make([]string, len(devices))
+	for i, dev := range devices {
+		serials[i] = dev.SerialNumber
+	}
+	orderedSerials := dedupeAndSort(serials)
+	unlocks := make([]func(), 0, len(orderedSerials))
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
+	for _, serial := range orderedSerials {
+		unlock := s.acquireDeviceSwitchLock(ctx, serial)
+		if unlock == nil {
+			return nil, ctx.Err()
+		}
+		unlocks = append(unlocks, unlock)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	assessments := make([]memoryAssessment, len(devices))
+	deviceStopIDs := make([][]string, len(devices))
+	var anyStops bool
+
+	approved := map[string]bool{}
+	if record.StopProtected {
+		for _, id := range record.ProtectedProcessIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				approved[trimmed] = true
+			}
+		}
+	}
+
+	rt := s.manifests.Runtimes.Targets[target]
+	remainingDiskNeed := ComputeRequiredDiskBytes(true, 0, rt, nil)
+
+	for i, dev := range devices {
+		res, err := s.fetchDeviceResources(ctx, dev.SerialNumber, record.UserID)
+		if err != nil {
+			return nil, fmt.Errorf("启动前复核算力舱 %s 资源失败: %w", dev.NameOrSerial(), err)
+		}
+		procStatus, err := s.fetchProcessStatus(ctx, dev.SerialNumber, record.UserID)
+		if err != nil {
+			return nil, fmt.Errorf("启动前复核算力舱 %s 进程失败: %w", dev.NameOrSerial(), err)
+		}
+		if res.DiskAvailableKnown && res.DiskAvailableBytes < remainingDiskNeed {
+			return nil, fmt.Errorf("启动前复核算力舱 %s 磁盘空间不足：剩余 %s，启动及编译缓存需至少 %s",
+				dev.NameOrSerial(), formatBytesGiB(res.DiskAvailableBytes), formatBytesGiB(remainingDiskNeed))
+		}
+
+		assessment := assessMemoryAndProcesses(target, res, procStatus, settings.ContextLength, s.manifests)
+		if assessment.totalCapacityInsufficient() {
+			return assessments, fmt.Errorf("%s：%s", dev.NameOrSerial(), assessment.insufficientMemoryMessage())
+		}
+
+		stopIDs := append([]string(nil), assessment.ExistingStopIDs...)
+		if len(stopIDs) > 0 && !record.StopExisting && !record.StopProtected {
+			return assessments, fmt.Errorf("算力舱 %s 检测到已有同类实例运行，请确认停止后重试", dev.NameOrSerial())
+		}
+
+		if assessment.ShortfallBytes > 0 {
+			if len(assessment.ProtectedStopIDs) == 0 {
+				return assessments, fmt.Errorf("%s：%s", dev.NameOrSerial(), assessment.insufficientMemoryMessage())
+			}
+			for _, pid := range assessment.ProtectedStopIDs {
+				if !approved[pid] {
+					return assessments, fmt.Errorf("准备完成后在 %s 检测到未授权的冲突模型服务 (%s)，已保留已准备文件，请重新确认停止后启动或重试", dev.NameOrSerial(), pid)
+				}
+			}
+			stopIDs = append(stopIDs, assessment.ProtectedStopIDs...)
+		}
+
+		stopIDs = dedupeAndSort(stopIDs)
+		if len(stopIDs) == 0 && assessment.AvailableBytes < assessment.Budget.RequiredBytes {
+			return assessments, fmt.Errorf("%s：%s", dev.NameOrSerial(), assessment.insufficientMemoryMessage())
+		}
+		assessments[i] = assessment
+		deviceStopIDs[i] = stopIDs
+		if len(stopIDs) > 0 {
+			anyStops = true
+		}
+	}
+
+	if !anyStops {
+		return assessments, nil
+	}
+
+	if err := s.requireSelectiveProcessStop(ctx, record.UserID); err != nil {
+		return assessments, err
+	}
+
+	s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+		rec.Stage = "stopping"
+		rec.Message = "准备完成，正在停止双机冲突模型并等待内存释放"
+		rec.Progress = progressStopStart
+		rec.PhaseProgress = 0
+	})
+
+	for i, dev := range devices {
+		stopIDs := deviceStopIDs[i]
+		if len(stopIDs) == 0 {
+			continue
+		}
+		if err := s.postHostJSONWithClient(ctx, s.stopClient, "/devices/"+url.PathEscape(dev.SerialNumber)+"/process/stop", ProcessStopRequest{PackageIDs: stopIDs}, record.UserID, nil); err != nil {
+			return assessments, fmt.Errorf("在 %s 停止已授权冲突模型失败: %w", dev.NameOrSerial(), err)
+		}
+		releasedResources, err := s.waitForMemoryRelease(ctx, dev.SerialNumber, record.UserID, stopIDs, assessments[i].Budget.RequiredBytes)
+		if err != nil {
+			return assessments, fmt.Errorf("等待 %s 释放内存失败: %w", dev.NameOrSerial(), err)
+		}
+		assessments[i].Resources = releasedResources
+		assessments[i].AvailableBytes = releasedResources.MemoryAvailableBytes
+		assessments[i].ProjectedAvailableBytes = releasedResources.MemoryAvailableBytes
+		assessments[i].ShortfallBytes = 0
+	}
+
+	return assessments, nil
+}
+
 func (s *Server) switchResourcesBeforeStart(ctx context.Context, record DeploymentRecord, target string, settings deploymentSettings) (memoryAssessment, error) {
 	unlock := s.acquireDeviceSwitchLock(ctx, record.SerialNumber)
 	if unlock == nil {
@@ -1018,6 +1398,10 @@ func (s *Server) waitForMemoryRelease(ctx context.Context, serial, userID string
 // Legacy Host builds without this route (404) are tolerated cleanly unless the
 // device itself is reported unbound.
 func (s *Server) registerServiceOwnership(ctx context.Context, serialNumber, userID string) error {
+	return s.registerServiceOwnershipForService(ctx, serialNumber, config.DefaultServiceName, userID)
+}
+
+func (s *Server) registerServiceOwnershipForService(ctx context.Context, serialNumber, serviceID, userID string) error {
 	reqCtx, cancel := context.WithTimeout(ctx, ownershipRegisterTimeout)
 	defer cancel()
 
@@ -1028,7 +1412,7 @@ func (s *Server) registerServiceOwnership(ctx context.Context, serialNumber, use
 		s.hostPath("/devices/"+url.PathEscape(serialNumber)+"/services/ownership"),
 		ServiceOwnershipRequest{
 			PackageID: config.PackageID,
-			ServiceID: config.DefaultServiceName,
+			ServiceID: serviceID,
 		},
 		userID,
 	)
@@ -1056,6 +1440,193 @@ func (s *Server) registerServiceOwnership(ctx context.Context, serialNumber, use
 		return errors.New("主项目未确认模型服务归属登记")
 	}
 	return nil
+}
+
+func (s *Server) stopPairServices(ctx context.Context, serials []string, userID string) error {
+	if len(serials) == 0 {
+		return nil
+	}
+	var errs []error
+	for rank, serial := range serials {
+		serial = strings.TrimSpace(serial)
+		if serial == "" {
+			continue
+		}
+		serviceID := config.DefaultServiceName
+		if rank == 1 {
+			serviceID = config.WorkerServiceName
+		}
+		if err := s.postHostJSONWithClient(ctx, s.stopClient, "/devices/"+url.PathEscape(serial)+"/process/stop", ProcessStopRequest{
+			PackageIDs: []string{serviceID},
+		}, userID, nil); err != nil {
+			errs = append(errs, fmt.Errorf("停止 %s (%s) 失败: %w", serial, serviceID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) applyServiceProgress(recordID string, st HostServiceDeployStatus, started time.Time) {
+	stage, msg, pct, phasePct := mapServicePhase(st, time.Since(started))
+	s.updateRecord(recordID, func(rec *DeploymentRecord) {
+		rec.Stage = stage
+		rec.Message = msg
+		rec.Progress = pct
+		rec.PhaseProgress = phasePct
+		rec.Estimated = st.Estimated || !st.AggregateProgress
+	})
+}
+
+func (s *Server) deployPairAndWaitHealthy(ctx context.Context, record DeploymentRecord, devices []Device, primaryCompose, workerCompose []byte) error {
+	if len(devices) != config.RequiredDeviceCount {
+		return fmt.Errorf("双机启动需要 %d 台算力舱，当前为 %d 台", config.RequiredDeviceCount, len(devices))
+	}
+	startCtx, cancel := context.WithTimeout(ctx, serviceStartupTimeout)
+	defer cancel()
+
+	s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+		rec.Stage = "starting"
+		rec.Message = "登记双机服务归属并拉起 Rank 1 工作容器"
+		rec.Progress = progressServiceStart
+		rec.PhaseProgress = 0
+		rec.Estimated = true
+	})
+
+	if err := s.registerServiceOwnershipForService(startCtx, devices[1].SerialNumber, config.WorkerServiceName, record.UserID); err != nil {
+		return err
+	}
+	if err := s.registerServiceOwnershipForService(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID); err != nil {
+		return err
+	}
+
+	workerReq := DeployServiceRequest{
+		ServiceID:      config.WorkerServiceName,
+		OwnerPackageID: config.PackageID,
+		Compose:        string(workerCompose),
+		ForceRecreate:  false,
+		DirOverWrite:   true,
+	}
+	workerErr := s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(devices[1].SerialNumber)+"/services/deploy", workerReq, record.UserID, nil)
+	if workerErr != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), processStopTimeout)
+		_ = s.stopPairServices(stopCtx, []string{devices[0].SerialNumber, devices[1].SerialNumber}, record.UserID)
+		stopCancel()
+		return errors.New(s.collectDeployFailureDiagnosticForService(devices[1].SerialNumber, config.WorkerServiceName, record.UserID, workerErr))
+	}
+
+	started := time.Now()
+	seq := newStartupPhaseSequencer(startCtx, func(st HostServiceDeployStatus) {
+		s.applyServiceProgress(record.ID, st, started)
+	})
+
+	s.updateRecord(record.ID, func(rec *DeploymentRecord) {
+		rec.Stage = "starting"
+		rec.Message = "Rank 1 工作节点已提交，正在启动 Rank 0 主推理节点并等待双机就绪"
+		rec.Progress = progressServiceStart
+		rec.PhaseProgress = 15
+		rec.Estimated = true
+	})
+
+	primaryReq := DeployServiceRequest{
+		ServiceID:      config.DefaultServiceName,
+		OwnerPackageID: config.PackageID,
+		Compose:        string(primaryCompose),
+		ForceRecreate:  false,
+		DirOverWrite:   true,
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(devices[0].SerialNumber)+"/services/deploy", primaryReq, record.UserID, nil)
+	}()
+
+	pairSerials := []string{devices[0].SerialNumber, devices[1].SerialNumber}
+	stopPairOnError := func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), processStopTimeout)
+		_ = s.stopPairServices(stopCtx, pairSerials, record.UserID)
+		stopCancel()
+	}
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+PairDeployLoop:
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				stopPairOnError()
+				return errors.New(s.collectDeployFailureDiagnosticForService(devices[0].SerialNumber, config.DefaultServiceName, record.UserID, err))
+			}
+			break PairDeployLoop
+		case <-ticker.C:
+			if diag := s.checkFatalServiceProgressForService(startCtx, devices[1].SerialNumber, config.WorkerServiceName, record.UserID, started); diag != nil {
+				stopPairOnError()
+				return fmt.Errorf("Rank 1 工作节点异常: %w", diag)
+			}
+			s.pollServiceDeployProgressIntoSequencer(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started, seq)
+		case <-startCtx.Done():
+			stopPairOnError()
+			return startCtx.Err()
+		}
+	}
+
+	for {
+		var h HealthResponse
+		err := s.postHostJSON(startCtx, "/devices/"+url.PathEscape(devices[0].SerialNumber)+"/services/health", HealthRequest{
+			Port: config.DefaultAPIPort,
+			Path: "/v1/models",
+		}, record.UserID, &h)
+		if err == nil && h.Healthy && responseContainsPublicModel(h.Body) {
+			seq.Finish()
+			return nil
+		}
+		if diag := s.checkFatalServiceProgressForService(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started); diag != nil {
+			stopPairOnError()
+			return diag
+		}
+		if diag := s.checkFatalServiceProgressForService(startCtx, devices[1].SerialNumber, config.WorkerServiceName, record.UserID, started); diag != nil {
+			stopPairOnError()
+			return fmt.Errorf("Rank 1 工作节点异常: %w", diag)
+		}
+		s.pollServiceDeployProgressIntoSequencer(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started, seq)
+
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-startCtx.Done():
+			timer.Stop()
+			stopPairOnError()
+			return errors.New(s.collectDeployFailureDiagnosticForService(devices[0].SerialNumber, config.DefaultServiceName, record.UserID, startCtx.Err()))
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Server) pollServiceDeployProgressIntoSequencer(ctx context.Context, serial, serviceID, userID string, started time.Time, seq *startupPhaseSequencer) {
+	if seq == nil {
+		return
+	}
+	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/progress?serviceId="+url.QueryEscape(serviceID)), nil, userID)
+	if err == nil {
+		var st HostServiceDeployStatus
+		code := resp.StatusCode
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st)
+		resp.Body.Close()
+		if code == http.StatusOK && decErr == nil {
+			seq.Publish(st)
+			return
+		}
+	}
+	stage, msg, pct, phasePct := mapElapsedStartupPhase(time.Since(started))
+	seq.Publish(HostServiceDeployStatus{
+		ServiceID:         serviceID,
+		Stage:             stage,
+		Status:            "estimated",
+		Progress:          pct,
+		AggregateProgress: true,
+		PhaseProgress:     phasePct,
+		Estimated:         true,
+		Message:           msg,
+	})
 }
 
 func (s *Server) deployAndWaitHealthy(ctx context.Context, record DeploymentRecord, compose []byte) error {
@@ -1149,7 +1720,11 @@ func responseContainsPublicModel(body string) bool {
 }
 
 func (s *Server) pollServiceDeployProgress(ctx context.Context, record DeploymentRecord, started time.Time) {
-	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(record.SerialNumber)+"/services/progress?serviceId="+url.QueryEscape(config.DefaultServiceName)), nil, record.UserID)
+	s.pollServiceDeployProgressForService(ctx, record, record.SerialNumber, config.DefaultServiceName, started)
+}
+
+func (s *Server) pollServiceDeployProgressForService(ctx context.Context, record DeploymentRecord, serial, serviceID string, started time.Time) {
+	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/progress?serviceId="+url.QueryEscape(serviceID)), nil, record.UserID)
 	if err == nil {
 		var st HostServiceDeployStatus
 		code := resp.StatusCode
@@ -1178,7 +1753,11 @@ func (s *Server) pollServiceDeployProgress(ctx context.Context, record Deploymen
 }
 
 func (s *Server) checkFatalServiceProgress(ctx context.Context, serial, userID string, started time.Time) error {
-	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/progress?serviceId="+url.QueryEscape(config.DefaultServiceName)), nil, userID)
+	return s.checkFatalServiceProgressForService(ctx, serial, config.DefaultServiceName, userID, started)
+}
+
+func (s *Server) checkFatalServiceProgressForService(ctx context.Context, serial, serviceID, userID string, started time.Time) error {
+	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/progress?serviceId="+url.QueryEscape(serviceID)), nil, userID)
 	if err != nil {
 		return nil
 	}
@@ -1206,9 +1785,13 @@ func (s *Server) checkFatalServiceProgress(ctx context.Context, serial, userID s
 }
 
 func (s *Server) collectDeployFailureDiagnostic(serial, userID string, fallback error) string {
+	return s.collectDeployFailureDiagnosticForService(serial, config.DefaultServiceName, userID, fallback)
+}
+
+func (s *Server) collectDeployFailureDiagnosticForService(serial, serviceID, userID string, fallback error) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/progress?serviceId="+url.QueryEscape(config.DefaultServiceName)), nil, userID)
+	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/progress?serviceId="+url.QueryEscape(serviceID)), nil, userID)
 	if err == nil {
 		var st HostServiceDeployStatus
 		code := resp.StatusCode

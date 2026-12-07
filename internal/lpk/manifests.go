@@ -246,10 +246,16 @@ func (m *LoadedManifests) ValidateTargetLocked(target string) error {
 			if len(files) == 0 {
 				return fmt.Errorf("模型 %s (%s) 尚未锁定逐文件 SHA256 清单", g.ID, provider)
 			}
+			seenBasenames := make(map[string]string, len(files))
 			for _, f := range files {
 				if f.Size <= 0 || !validSHA256Hex(f.SHA256) || cleanRelPath(f.Path) == "" {
 					return fmt.Errorf("模型文件 %s/%s 清单无效", g.ID, f.Path)
 				}
+				base := path.Base(f.Path)
+				if prev, dup := seenBasenames[base]; dup {
+					return fmt.Errorf("模型 %s (%s) 存在重名扁平化文件: %s 与 %s", g.ID, provider, prev, f.Path)
+				}
+				seenBasenames[base] = f.Path
 				u := BuildModelFileURL(provider, pin, f.Path)
 				if err := ValidateAllowedSourceURL(u, provider); err != nil {
 					return err

@@ -151,7 +151,7 @@ def stage_verify_device_artifacts() -> dict[str, Any]:
     for g in models.get("models", []):
         if not g.get("files"):
             missing.append(f"models.json:{g['id']} files empty")
-    for target in ("thor", "orin-jp7", "orin-jp6"):
+    for target in ("thor",):
         rt = runtimes.get("targets", {}).get(target, {})
         if not rt.get("sha256") or not rt.get("imageId"):
             missing.append(f"runtimes.json:{target} runtime archive/imageId not yet locked")

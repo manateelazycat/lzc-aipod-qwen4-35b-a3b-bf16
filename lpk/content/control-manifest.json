@@ -5,7 +5,7 @@
   "version": "0.1.2",
   "bundled": true,
   "binaryName": "qwen4-bf16-lpk",
-  "binarySha256": "d576e57b696b578f25d14006e9c426f8b0b2ba7d6365933f380193ddeb5ca07e",
-  "size": 3066362,
-  "sha256": "3584fb8b484659d31787906e377e6ea05442e017c6cabaafb481b30ec4b3c7ec"
+  "binarySha256": "2cc11a30e1a5bfcb759736579128366cbc0489a4b30e17b4754b22919944a78c",
+  "size": 3094040,
+  "sha256": "968bd102f2af6cd113addf795bcb86070eb9995768033b6f1ce27a815d08574e"
 }

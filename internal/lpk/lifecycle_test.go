@@ -104,17 +104,18 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 		mu              sync.Mutex
 		events          []string
 		ownedServices   = map[string]bool{}
-		oldServiceAlive = true
-		imageLoaded     = false
-		modelUploaded   = false
-		serviceDeployed = false
-		serviceDeleted  = false
+		oldServiceAlive = map[string]bool{"thor-1": true, "thor-2": false}
+		imageLoaded     = map[string]bool{}
+		modelUploaded   = map[string]bool{}
+		serviceDeployed = map[string]bool{}
+		serviceDeleted  = map[string]bool{}
 	)
 
 	mockHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		uid := strings.TrimSpace(r.Header.Get("X-HC-User-ID"))
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/capabilities":
 			writeJSON(w, http.StatusOK, HostCapabilities{
@@ -127,17 +128,28 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices":
-			writeJSON(w, http.StatusOK, []HostDevice{{
-				SerialNumber: "thor-1",
-				Name:         "Thor Dev",
-				Model:        "NVIDIA Jetson AGX Thor Developer Kit",
-				L4TVersion:   "39.2.0",
-				IP:           "192.168.1.141",
-				Online:       true,
-			}})
-		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices/thor-1/resources":
+			writeJSON(w, http.StatusOK, []HostDevice{
+				{
+					SerialNumber: "thor-1",
+					Name:         "Thor 1",
+					Model:        "NVIDIA Jetson AGX Thor Developer Kit",
+					L4TVersion:   "39.2.0",
+					IP:           "192.168.1.141",
+					Online:       true,
+				},
+				{
+					SerialNumber: "thor-2",
+					Name:         "Thor 2",
+					Model:        "NVIDIA Jetson AGX Thor Developer Kit",
+					L4TVersion:   "39.2.0",
+					IP:           "192.168.1.142",
+					Online:       true,
+				},
+			})
+		case len(parts) == 5 && parts[2] == "devices" && parts[4] == "resources":
+			sn := parts[3]
 			avail := int64(118 << 30)
-			if oldServiceAlive {
+			if oldServiceAlive[sn] {
 				avail = int64(10 << 30)
 			}
 			writeJSON(w, http.StatusOK, HostDeviceResources{
@@ -148,46 +160,60 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 				DiskAvailableBytes:   400 << 30,
 				DiskAvailableKnown:   true,
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices/thor-1/process/status":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "status":
+			sn := parts[3]
 			svcs := map[string]HostServiceStatus{"traefik": {MemoryUsage: 100 << 20}}
-			if oldServiceAlive {
+			if oldServiceAlive[sn] {
 				svcs["vllm-old"] = HostServiceStatus{MemoryUsage: 108 << 30}
 			}
 			writeJSON(w, http.StatusOK, HostProcessStatus{Services: svcs})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/artifacts/status":
-			events = append(events, "artifacts/status")
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "artifacts" && parts[5] == "status":
+			sn := parts[3]
+			events = append(events, "artifacts/status:"+sn)
 			writeJSON(w, http.StatusOK, ArtifactStatus{
 				Root:    "/ssd/lzc-ai-agent/models/qwen36",
-				Ready:   modelUploaded,
+				Ready:   modelUploaded[sn],
 				Missing: []string{"model/model.safetensors"},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/images/status":
-			events = append(events, "images/status")
-			writeJSON(w, http.StatusOK, ImageStatusResponse{Image: "local/qwen4-35b-a3b-bf16-thor:0.1.0", ImageID: imgID, Ready: imageLoaded})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "images" && parts[5] == "status":
+			sn := parts[3]
+			events = append(events, "images/status:"+sn)
+			writeJSON(w, http.StatusOK, ImageStatusResponse{Image: "local/qwen4-35b-a3b-bf16-thor:0.1.0", ImageID: imgID, Ready: imageLoaded[sn]})
 		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/artifacts/prepare":
 			events = append(events, "artifacts/prepare")
-			if !oldServiceAlive {
+			if !oldServiceAlive["thor-1"] {
 				t.Errorf("old service was stopped BEFORE artifacts/prepare completed!")
 			}
 			roleDir := filepath.Join(driveBase, strings.Trim(config.NetworkDriveDisplay, "/"), "model")
 			_ = os.MkdirAll(roleDir, 0o755)
 			_ = os.WriteFile(filepath.Join(roleDir, "model.safetensors"), modelContent, 0o600)
 			writeJSON(w, http.StatusAccepted, ArtifactPrepareResponse{JobID: "prep-1", Status: "succeeded", Progress: 100})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/artifacts/upload":
-			events = append(events, "artifacts/upload")
-			if !oldServiceAlive {
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "artifacts" && parts[5] == "upload":
+			sn := parts[3]
+			events = append(events, "artifacts/upload:"+sn)
+			if !oldServiceAlive["thor-1"] {
 				t.Errorf("old service was stopped BEFORE artifacts/upload completed!")
 			}
-			modelUploaded = true
+			modelUploaded[sn] = true
 			writeJSON(w, http.StatusOK, map[string]bool{"reused": false})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/images/load":
-			events = append(events, "images/load")
-			if !oldServiceAlive {
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "images" && parts[5] == "load":
+			sn := parts[3]
+			events = append(events, "images/load:"+sn)
+			if !oldServiceAlive["thor-1"] {
 				t.Errorf("old service was stopped BEFORE images/load completed!")
 			}
-			imageLoaded = true
+			imageLoaded[sn] = true
 			writeJSON(w, http.StatusOK, ImageLoadResponse{Status: "succeeded", Loaded: true, Progress: 100})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/services/ownership":
+		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/optical/prepare":
+			events = append(events, "optical/prepare")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"serialNumbers": []string{"thor-1", "thor-2"},
+				"txId":          "tx-1",
+				"transport":     "tmr",
+				"plans":         mockFourRailPlans(),
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "ownership":
+			sn := parts[3]
 			var req ServiceOwnershipRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if uid == "" {
@@ -195,47 +221,53 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing user"})
 				return
 			}
-			if req.PackageID != config.PackageID || req.ServiceID != config.DefaultServiceName {
-				t.Errorf("unexpected ownership request: %+v", req)
+			wantSvc := config.DefaultServiceName
+			if sn == "thor-2" {
+				wantSvc = config.WorkerServiceName
+			}
+			if req.PackageID != config.PackageID || req.ServiceID != wantSvc {
+				t.Errorf("unexpected ownership request on %s: %+v (want serviceId=%s)", sn, req, wantSvc)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ownership identity"})
 				return
 			}
-			events = append(events, "services/ownership")
-			ownedServices[uid+"|"+req.PackageID+"|"+req.ServiceID] = true
+			events = append(events, "services/ownership:"+sn)
+			ownedServices[sn+"|"+uid+"|"+req.PackageID+"|"+req.ServiceID] = true
 			writeJSON(w, http.StatusOK, ServiceOwnershipResponse{Registered: true})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/process/stop":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "stop":
+			sn := parts[3]
 			var req ProcessStopRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			events = append(events, "process/stop:"+strings.Join(req.PackageIDs, ","))
+			events = append(events, "process/stop:"+sn+":"+strings.Join(req.PackageIDs, ","))
 			if len(req.PackageIDs) == 0 {
 				t.Errorf("process/stop called with empty packageIds")
 			}
 			for _, id := range req.PackageIDs {
 				if id == "vllm-old" {
-					oldServiceAlive = false
+					oldServiceAlive[sn] = false
 				}
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"stopped": req.PackageIDs})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/services/deploy":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "deploy":
+			sn := parts[3]
 			var req DeployServiceRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req.OwnerPackageID != "" && !ownedServices[uid+"|"+req.OwnerPackageID+"|"+req.ServiceID] {
+			if req.OwnerPackageID != "" && !ownedServices[sn+"|"+uid+"|"+req.OwnerPackageID+"|"+req.ServiceID] {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "service ownership is not registered"})
 				return
 			}
-			events = append(events, "services/deploy")
-			serviceDeployed = true
+			events = append(events, "services/deploy:"+sn+":"+req.ServiceID)
+			serviceDeployed[sn] = true
 			writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
-		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices/thor-1/services/progress":
-			writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: config.DefaultServiceName, Stage: "health_check", Progress: 98})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/services/health":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "progress":
+			writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: r.URL.Query().Get("serviceId"), Stage: "health_check", Progress: 98})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "health":
 			writeJSON(w, http.StatusOK, HealthResponse{
 				Healthy:    true,
 				StatusCode: 200,
 				Body:       fmt.Sprintf(`{"data":[{"id":%q}]}`, config.PublicModelID),
 			})
-		case r.Method == http.MethodDelete && r.URL.Path == "/model-host/v1/devices/thor-1/services/"+config.DefaultServiceName:
-			serviceDeleted = true
+		case r.Method == http.MethodDelete && len(parts) == 6 && parts[2] == "devices" && parts[4] == "services":
+			serviceDeleted[parts[3]+":"+parts[5]] = true
 			writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 		default:
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unhandled " + r.URL.Path})
@@ -249,29 +281,31 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"}}`)
+	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1","thor-2"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"}}`)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "vllm-old") {
 		t.Fatalf("expected 409 conflict with vllm-old, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	rec = doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"},"stopProtected":true,"protectedProcessIds":["vllm-old"]}`)
+	rec = doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1","thor-2"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"},"stopProtected":true,"protectedProcessIds":["vllm-old"]}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 accepted, got %d (%s)", rec.Code, rec.Body.String())
 	}
 	var dep DeploymentRecord
 	_ = json.Unmarshal(rec.Body.Bytes(), &dep)
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
+		var cur DeploymentRecord
 		r2 := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+dep.ID, "u1", "")
-		_ = json.Unmarshal(r2.Body.Bytes(), &dep)
+		_ = json.Unmarshal(r2.Body.Bytes(), &cur)
+		dep = cur
 		if dep.Status == "succeeded" || dep.Status == "failed" {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if dep.Status != "succeeded" || !serviceDeployed {
-		t.Fatalf("deployment failed: status=%s err=%s", dep.Status, dep.Error)
+	if dep.Status != "succeeded" || !serviceDeployed["thor-1"] || !serviceDeployed["thor-2"] {
+		t.Fatalf("deployment failed: status=%s err=%s deployed=%v", dep.Status, dep.Error, serviceDeployed)
 	}
 
 	mu.Lock()
@@ -281,10 +315,11 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 	idxUpload := indexOfPrefix(evList, "artifacts/upload")
 	idxLoad := indexOfPrefix(evList, "images/load")
 	idxOwnership := indexOfPrefix(evList, "services/ownership")
-	idxStop := indexOfPrefix(evList, "process/stop:vllm-old")
-	idxDeploy := indexOfPrefix(evList, "services/deploy")
-	if !(idxPrepare >= 0 && idxUpload > idxPrepare && idxLoad > idxUpload && idxOwnership > idxLoad && idxStop > idxOwnership && idxDeploy > idxStop) {
-		t.Fatalf("deferred stop & ownership ordering violated! events=%v", evList)
+	idxStop := indexOfPrefix(evList, "process/stop:thor-1:vllm-old")
+	idxDeploy1 := indexOfPrefix(evList, "services/deploy:thor-2:"+config.WorkerServiceName)
+	idxDeploy0 := indexOfPrefix(evList, "services/deploy:thor-1:"+config.DefaultServiceName)
+	if !(idxPrepare >= 0 && idxUpload > idxPrepare && idxLoad > idxUpload && idxOwnership > idxLoad && idxStop > idxOwnership && idxDeploy1 > idxStop && idxDeploy0 > idxDeploy1) {
+		t.Fatalf("deferred stop, ownership & rank1->rank0 ordering violated! events=%v", evList)
 	}
 
 	if otherUser := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+dep.ID, "u2", ""); otherUser.Code != http.StatusNotFound {
@@ -298,7 +333,7 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 	}
 
 	delKeep := doAPI(t, srv, http.MethodDelete, "/api/v1/deployments/"+dep.ID+"?deleteData=false", "u1", "")
-	if delKeep.Code != http.StatusOK || serviceDeleted {
+	if delKeep.Code != http.StatusOK || len(serviceDeleted) > 0 {
 		t.Fatalf("deleteData=false failed or deleted data: code=%d serviceDeleted=%v", delKeep.Code, serviceDeleted)
 	}
 	srv.Close()
@@ -312,16 +347,18 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 		t.Fatalf("deleted record resurrected after restart: %s", listAfterRestart.Body.String())
 	}
 
-	rec2 := doAPI(t, srv2, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"},"stopExisting":true}`)
+	rec2 := doAPI(t, srv2, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1","thor-2"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"},"stopExisting":true}`)
 	if rec2.Code != http.StatusAccepted {
 		t.Fatalf("redeploy failed: %d (%s)", rec2.Code, rec2.Body.String())
 	}
 	var dep2 DeploymentRecord
 	_ = json.Unmarshal(rec2.Body.Bytes(), &dep2)
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
+		var cur DeploymentRecord
 		r2 := doAPI(t, srv2, http.MethodGet, "/api/v1/deployments/"+dep2.ID, "u1", "")
-		_ = json.Unmarshal(r2.Body.Bytes(), &dep2)
+		_ = json.Unmarshal(r2.Body.Bytes(), &cur)
+		dep2 = cur
 		if dep2.Status == "succeeded" || dep2.Status == "failed" {
 			break
 		}
@@ -331,7 +368,7 @@ func TestDeferredStopAndPersistentDataLifecycle(t *testing.T) {
 		t.Fatalf("redeploy did not succeed: %s (%s)", dep2.Status, dep2.Error)
 	}
 	delDestroy := doAPI(t, srv2, http.MethodDelete, "/api/v1/deployments/"+dep2.ID+"?deleteData=true", "u1", "")
-	if delDestroy.Code != http.StatusOK || !serviceDeleted {
+	if delDestroy.Code != http.StatusOK || !serviceDeleted["thor-1:"+config.DefaultServiceName] || !serviceDeleted["thor-2:"+config.WorkerServiceName] {
 		t.Fatalf("deleteData=true failed: code=%d serviceDeleted=%v", delDestroy.Code, serviceDeleted)
 	}
 }
@@ -352,6 +389,7 @@ func TestServiceOwnershipRegistrationAndConflictProtection(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		uid := strings.TrimSpace(r.Header.Get("X-HC-User-ID"))
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/capabilities":
 			writeJSON(w, http.StatusOK, HostCapabilities{
@@ -363,17 +401,27 @@ func TestServiceOwnershipRegistrationAndConflictProtection(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices":
-			writeJSON(w, http.StatusOK, []HostDevice{{
-				SerialNumber: "thor-1",
-				Name:         "Thor Dev",
-				Model:        "NVIDIA Jetson AGX Thor Developer Kit",
-				L4TVersion:   "39.2.0",
-				IP:           "192.168.1.141",
-				Online:       true,
-			}})
-		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices/thor-1/resources":
+			writeJSON(w, http.StatusOK, []HostDevice{
+				{
+					SerialNumber: "thor-1",
+					Name:         "Thor 1",
+					Model:        "NVIDIA Jetson AGX Thor Developer Kit",
+					L4TVersion:   "39.2.0",
+					IP:           "192.168.1.141",
+					Online:       true,
+				},
+				{
+					SerialNumber: "thor-2",
+					Name:         "Thor 2",
+					Model:        "NVIDIA Jetson AGX Thor Developer Kit",
+					L4TVersion:   "39.2.0",
+					IP:           "192.168.1.142",
+					Online:       true,
+				},
+			})
+		case len(parts) == 5 && parts[2] == "devices" && parts[4] == "resources":
 			avail := int64(118 << 30)
-			if oldServiceAlive {
+			if parts[3] == "thor-1" && oldServiceAlive {
 				avail = int64(10 << 30)
 			}
 			writeJSON(w, http.StatusOK, HostDeviceResources{
@@ -384,25 +432,33 @@ func TestServiceOwnershipRegistrationAndConflictProtection(t *testing.T) {
 				DiskAvailableBytes:   400 << 30,
 				DiskAvailableKnown:   true,
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices/thor-1/process/status":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "status":
 			svcs := map[string]HostServiceStatus{}
-			if oldServiceAlive {
+			if parts[3] == "thor-1" && oldServiceAlive {
 				svcs["vllm-old"] = HostServiceStatus{MemoryUsage: 108 << 30}
 			}
 			writeJSON(w, http.StatusOK, HostProcessStatus{Services: svcs})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/artifacts/status":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "artifacts" && parts[5] == "status":
 			writeJSON(w, http.StatusOK, ArtifactStatus{
 				Root:  "/ssd/lzc-ai-agent/models/qwen36",
 				Ready: true,
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/images/status":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "images" && parts[5] == "status":
 			writeJSON(w, http.StatusOK, ImageStatusResponse{Image: "local/qwen4-35b-a3b-bf16-thor:0.1.0", ImageID: imgID, Ready: true})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/services/ownership":
+		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/optical/prepare":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"serialNumbers": []string{"thor-1", "thor-2"},
+				"txId":          "tx-1",
+				"transport":     "tmr",
+				"plans":         mockFourRailPlans(),
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "ownership":
+			sn := parts[3]
 			var req ServiceOwnershipRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			switch ownershipMode {
 			case "ok":
-				ownedServices[uid+"|"+req.PackageID+"|"+req.ServiceID] = true
+				ownedServices[sn+"|"+uid+"|"+req.PackageID+"|"+req.ServiceID] = true
 				writeJSON(w, http.StatusOK, ServiceOwnershipResponse{Registered: true})
 			case "legacy404":
 				w.WriteHeader(http.StatusNotFound)
@@ -416,22 +472,23 @@ func TestServiceOwnershipRegistrationAndConflictProtection(t *testing.T) {
 			default:
 				http.NotFound(w, r)
 			}
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/process/stop":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "stop":
 			stopCalls++
 			oldServiceAlive = false
 			writeJSON(w, http.StatusOK, map[string]any{"stopped": []string{"vllm-old"}})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/services/deploy":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "deploy":
+			sn := parts[3]
 			deployCalls++
 			var req DeployServiceRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req.OwnerPackageID != "" && !ownedServices[uid+"|"+req.OwnerPackageID+"|"+req.ServiceID] {
+			if req.OwnerPackageID != "" && !ownedServices[sn+"|"+uid+"|"+req.OwnerPackageID+"|"+req.ServiceID] {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "service ownership is not registered"})
 				return
 			}
 			writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
-		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices/thor-1/services/progress":
-			writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: config.DefaultServiceName, Stage: "health_check", Progress: 98})
-		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/devices/thor-1/services/health":
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "progress":
+			writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: r.URL.Query().Get("serviceId"), Stage: "health_check", Progress: 98})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "health":
 			writeJSON(w, http.StatusOK, HealthResponse{
 				Healthy:    true,
 				StatusCode: 200,
@@ -480,7 +537,7 @@ func TestServiceOwnershipRegistrationAndConflictProtection(t *testing.T) {
 	oldServiceAlive = true
 	mu.Unlock()
 
-	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"},"stopProtected":true,"protectedProcessIds":["vllm-old"]}`)
+	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1","thor-2"],"parameters":{"contextLength":131072,"modelProvider":"modelscope"},"stopProtected":true,"protectedProcessIds":["vllm-old"]}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 accepted, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -512,10 +569,12 @@ func TestServiceOwnershipRegistrationAndConflictProtection(t *testing.T) {
 	if retryRec.Code != http.StatusAccepted {
 		t.Fatalf("expected retry 202, got %d (%s)", retryRec.Code, retryRec.Body.String())
 	}
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
+		var cur DeploymentRecord
 		r2 := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+dep.ID, "u1", "")
-		_ = json.Unmarshal(r2.Body.Bytes(), &dep)
+		_ = json.Unmarshal(r2.Body.Bytes(), &cur)
+		dep = cur
 		if dep.Status == "succeeded" || dep.Status == "failed" {
 			break
 		}
@@ -527,8 +586,8 @@ func TestServiceOwnershipRegistrationAndConflictProtection(t *testing.T) {
 	mu.Lock()
 	finalStops, finalDeploys := stopCalls, deployCalls
 	mu.Unlock()
-	if finalStops != 1 || finalDeploys != 1 {
-		t.Fatalf("expected 1 stop and 1 deploy after retry, got stopCalls=%d deployCalls=%d", finalStops, finalDeploys)
+	if finalStops != 1 || finalDeploys != 2 {
+		t.Fatalf("expected 1 stop and 2 deploys (rank1+rank0) after retry, got stopCalls=%d deployCalls=%d", finalStops, finalDeploys)
 	}
 }
 
@@ -684,6 +743,13 @@ func TestConcurrentThorNodesSerializePrepareAndDeployInParallel(t *testing.T) {
 			sn := parts[3]
 			imageLoaded[sn] = true
 			writeJSON(w, http.StatusOK, ImageLoadResponse{Status: "succeeded", Loaded: true, Progress: 100})
+		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/optical/prepare":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"serialNumbers": []string{"sn-thor-1", "sn-thor-2"},
+				"txId":          "tx-pair",
+				"transport":     "tmr",
+				"plans":         mockFourRailPlans(),
+			})
 		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "ownership":
 			sn := parts[3]
 			var req ServiceOwnershipRequest
@@ -720,31 +786,32 @@ func TestConcurrentThorNodesSerializePrepareAndDeployInParallel(t *testing.T) {
 	}
 	defer srv.Close()
 
-	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["sn-thor-1","sn-thor-2"],"parameters":{"contextLength":65536,"modelProvider":"modelscope"}}`)
+	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["sn-thor-1","sn-thor-2"],"parameters":{"contextLength":65536,"concurrency":8,"modelProvider":"modelscope"}}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 accepted, got %d (%s)", rec.Code, rec.Body.String())
 	}
-	var batch struct {
-		Records []DeploymentRecord `json:"records"`
+	var dep DeploymentRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &dep); err != nil {
+		t.Fatalf("failed to decode unified dual-Thor DeploymentRecord: %v (%s)", err, rec.Body.String())
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &batch); err != nil || len(batch.Records) != 2 {
-		t.Fatalf("expected 2 deployment records, got %s (err=%v)", rec.Body.String(), err)
+	if len(dep.SerialNumbers) != 2 || dep.SerialNumbers[0] != "sn-thor-1" || dep.SerialNumbers[1] != "sn-thor-2" {
+		t.Fatalf("expected dual-Thor SerialNumbers=[sn-thor-1 sn-thor-2], got %+v", dep.SerialNumbers)
+	}
+	if dep.Mode != string(config.ModeFixed) || dep.Concurrency != 8 {
+		t.Fatalf("expected mode=%s concurrency=8, got mode=%s concurrency=%d", config.ModeFixed, dep.Mode, dep.Concurrency)
 	}
 
 	deadline := time.Now().Add(15 * time.Second)
-	for _, r0 := range batch.Records {
-		var dep DeploymentRecord
-		for time.Now().Before(deadline) {
-			resp := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+r0.ID, "u1", "")
-			_ = json.Unmarshal(resp.Body.Bytes(), &dep)
-			if dep.Status == "succeeded" || dep.Status == "failed" {
-				break
-			}
-			time.Sleep(25 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		resp := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+dep.ID, "u1", "")
+		_ = json.Unmarshal(resp.Body.Bytes(), &dep)
+		if dep.Status == "succeeded" || dep.Status == "failed" {
+			break
 		}
-		if dep.Status != "succeeded" {
-			t.Fatalf("device %s deployment failed: status=%s err=%s", r0.SerialNumber, dep.Status, dep.Error)
-		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if dep.Status != "succeeded" {
+		t.Fatalf("dual-Thor deployment failed: status=%s err=%s", dep.Status, dep.Error)
 	}
 
 	mu.Lock()
@@ -758,6 +825,22 @@ func TestConcurrentThorNodesSerializePrepareAndDeployInParallel(t *testing.T) {
 	if !gotDeployed1 || !gotDeployed2 {
 		t.Fatalf("expected both Thor devices deployed: thor1=%v thor2=%v", gotDeployed1, gotDeployed2)
 	}
+}
+
+func mockFourRailPlans() [2][]opticalPlan {
+	var plans [2][]opticalPlan
+	ifaces := []string{"mgbe0_0", "mgbe1_0", "mgbe2_0", "mgbe3_0"}
+	for i, ifc := range ifaces {
+		ip0 := fmt.Sprintf("10.24%d.0.1", i)
+		ip1 := fmt.Sprintf("10.24%d.0.2", i)
+		plans[0] = append(plans[0], opticalPlan{
+			Interface: ifc, PeerInterface: ifc, LocalCIDR: ip0 + "/24", PeerIP: ip1, PeerPort: i, MTU: 8966, TCPVerified: true,
+		})
+		plans[1] = append(plans[1], opticalPlan{
+			Interface: ifc, PeerInterface: ifc, LocalCIDR: ip1 + "/24", PeerIP: ip0, PeerPort: i, MTU: 8966, TCPVerified: true,
+		})
+	}
+	return plans
 }
 
 func doAPI(t *testing.T, srv *Server, method, path, userID, body string) *httptest.ResponseRecorder {

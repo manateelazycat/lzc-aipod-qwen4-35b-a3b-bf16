@@ -1,15 +1,5 @@
-0.1.2
-
-1. 落地 Blackwell 硬件 RDMA-PDL 三级重叠调度（1-CTA TMR AllReduce 等待网络回包期间由其余 19 个 SM 并行预读下游 Hyper-Connections 权重，GPU 忙碌率提升至 99.66%）。
-2. 为 DFlash2 草稿阶段引入 131K 纯 BF16 均衡热词表短名单（双卡各 65,536 行，100% 覆盖代码/英文 + 94.5% 常用中文，目标验证仍使用完整 248,320 满血 BF16 词表确保 100% 数学无损）与单次打包 AllGather，草稿 lm_head 耗时减半。
-3. 全线纯 BF16 DFlash2 实测性能再创新高（保留完整 3M 上下文 / 3.37M KV 池，MEM_FRAC=0.825 零页回收）：单流代码 98.6 TPS（纯解码 104.1 / 峰值 119.3 TPS）、中文散文 55.8 TPS、2 并发 171.3 TPS、4 并发 292.0 TPS、8 并发 250.8 TPS（单流 36.6 TPS）、1K/4K/16K 预填充 4,816.8 / 7,989.6 / 8,178.2 TPS、TTFT 132–145ms。
-
-0.1.1
-
-1. 启用预填充图瘦身（--disable-prefill-cuda-graph）、128 槽 Mamba 缓存与纯 BF16 DFlash2 FA4 环形草稿 KV，在整机稳留 14 GiB 零页回收前提下将最大上下文由 128K 提升 24 倍至 3M（3,145,728 tokens，纯 BF16 KV 池达 3.44M tokens）。
-2. 全线性能大幅跃升（纯 BF16 DFlash2 零量化）：单流解码 92.7 TPS（纯解码 98.0 / 峰值 99.5 TPS）、4 并发 282.6 TPS、8 并发 249.5 TPS（单流 36.5 TPS）、1K/4K/16K 冷预填充 4,789.5 / 8,022.3 / 8,193.7 TPS、TTFT 131–156ms。
-3. 统一采用 1280×1280 官方 Qwen 家族 LPK Logo。
-
-0.1.0
-
-首发 Qwen 4 35B A3B TP2 满血 BF16（零量化）双机 AGX Thor（SM110）LPK。
+0.1.3
+1. 修复双机 TP=2 部署控制器缺陷：启用双 T5000 协同（requiredDevices=2）、4 路光口/TMR 自动配置（/optical/prepare）与先 rank 1 后 rank 0 启动，解决单卡加载全量 105.6 GiB 权重导致显存不足问题。
+2. 发布自包含运行镜像 local/qwen4-35b-a3b-bf16-thor:0.1.3，内置 SM110a BF16 / TMR RDMA / GDN / HC_v3 内核与 131K 均衡热词表。
+3. 补全 RadixArk/Qwen4-35B-A3B-Dflash2 草稿模型清单与纯 BF16 DFlash2 FA4 启动参数，支持按上下文动态调整 --mem-fraction-static。
+4. 修复 models.json 中 tokenizer-compat/tokenizer_config.json 与根目录同名文件扁平化冲突导致的 SHA-256 校验失败，并增加同名文件校验拦截。

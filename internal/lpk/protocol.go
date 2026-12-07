@@ -28,18 +28,29 @@ type Descriptor struct {
 	Modes                  []ModeDescriptor                  `json:"modes"`
 }
 
+type opticalRequirements struct {
+	MinRails   int    `json:"minRails"`
+	MinMTU     int    `json:"minMtu"`
+	SameSubnet bool   `json:"sameSubnet"`
+	Transport  string `json:"transport"`
+}
+
+var modelOpticalRequirements = opticalRequirements{MinRails: 4, MinMTU: 8966, SameSubnet: true, Transport: "prefer-tmr"}
+
 type ModelDescriptor struct {
-	Name               string `json:"name"`
-	TaskType           string `json:"taskType,omitempty"`
-	InputMode          string `json:"inputMode,omitempty"`
-	OutputType         string `json:"outputType,omitempty"`
-	ContextLength      int    `json:"contextLength"`
-	MinContextLength   int    `json:"minContextLength,omitempty"`
-	MaxContextLength   int    `json:"maxContextLength,omitempty"`
-	SafeReserveBytes   int64  `json:"safeReserveBytes,omitempty"`
-	MaxConcurrency     int    `json:"maxConcurrency,omitempty"`
-	NetworkDrivePath   string `json:"networkDrivePath"`
-	ReuseAcrossDevices bool   `json:"reuseAcrossDevices"`
+	Optical            opticalRequirements `json:"optical"`
+	Name               string              `json:"name"`
+	TaskType           string              `json:"taskType,omitempty"`
+	InputMode          string              `json:"inputMode,omitempty"`
+	OutputType         string              `json:"outputType,omitempty"`
+	ContextLength      int                 `json:"contextLength"`
+	MinContextLength   int                 `json:"minContextLength,omitempty"`
+	MaxContextLength   int                 `json:"maxContextLength,omitempty"`
+	SafeReserveBytes   int64               `json:"safeReserveBytes,omitempty"`
+	MaxConcurrency     int                 `json:"maxConcurrency,omitempty"`
+	NetworkDrivePath   string              `json:"networkDrivePath"`
+	ReuseAcrossDevices bool                `json:"reuseAcrossDevices"`
+	RequiredDevices    int                 `json:"requiredDevices,omitempty"`
 }
 
 type ParameterDescriptor struct {
@@ -145,6 +156,7 @@ type HostDevice struct {
 	SerialNumber string `json:"serialNumber"`
 	Name         string `json:"name"`
 	Model        string `json:"model"`
+	TwModel      string `json:"twModel,omitempty"`
 	L4TVersion   string `json:"l4tVersion,omitempty"`
 	GoArch       string `json:"goArch,omitempty"`
 	Platform     string `json:"platform,omitempty"`
@@ -201,6 +213,7 @@ type Device struct {
 	SerialNumber string `json:"serialNumber"`
 	Name         string `json:"name"`
 	Model        string `json:"model"`
+	TwModel      string `json:"twModel,omitempty"`
 	L4TVersion   string `json:"l4tVersion,omitempty"`
 	Platform     string `json:"platform,omitempty"`
 	Target       string `json:"target,omitempty"`
@@ -451,8 +464,10 @@ type DeploymentRecord struct {
 	ModelID              string                 `json:"modelId"`
 	APIKey               string                 `json:"apiKey"`
 	SerialNumber         string                 `json:"serialNumber"`
+	SerialNumbers        []string               `json:"serialNumbers,omitempty"`
 	DeviceName           string                 `json:"deviceName"`
 	DeviceModel          string                 `json:"deviceModel"`
+	OpticalNetwork       *opticalNetwork        `json:"opticalNetwork,omitempty"`
 	RuntimeProfile       string                 `json:"runtimeProfile,omitempty"`
 	Mode                 string                 `json:"mode"`
 	MaxNumSeqs           int                    `json:"maxNumSeqs"`

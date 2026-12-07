@@ -51,7 +51,10 @@ func BuildInferenceCompose(target string, rt RuntimeTargetManifest, groups []Mod
 	if maxBatched <= 0 {
 		maxBatched = 8192
 	}
-	maxSeqs := lp.MaxNumSeqs
+	maxSeqs := settings.Concurrency
+	if maxSeqs <= 0 {
+		maxSeqs = lp.MaxNumSeqs
+	}
 	if maxSeqs <= 0 {
 		maxSeqs = config.MaxConcurrency
 	}
@@ -154,6 +157,193 @@ func BuildInferenceCompose(target string, rt RuntimeTargetManifest, groups []Mod
 	fmt.Fprintf(&out, "    healthcheck:\n      test: %s\n      interval: 10s\n      timeout: 10s\n      retries: 18\n      start_period: 20m\n", hcJSON)
 
 	return []byte(out.String()), nil
+}
+
+func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, rt RuntimeTargetManifest, groups []ModelGroupEntry, modelRoot, cacheDir string, settings deploymentSettings, budget MemoryBudget) ([]byte, error) {
+	if rank < 0 || rank > 1 {
+		return nil, fmt.Errorf("无效的分布式节点 rank %d", rank)
+	}
+	modelRoot = strings.TrimSpace(modelRoot)
+	if modelRoot == "" || modelRoot == "/" || !filepath.IsAbs(modelRoot) || strings.ContainsAny(modelRoot, "\r\n\x00:") {
+		return nil, errors.New("算力舱模型存储根目录无效")
+	}
+	cacheDir = strings.TrimSpace(cacheDir)
+	if cacheDir == "" || cacheDir == "." || cacheDir == ".." || filepath.Base(cacheDir) != cacheDir || strings.ContainsAny(cacheDir, "\\/\r\n\x00:") {
+		return nil, errors.New("运行缓存目录名称无效")
+	}
+	if strings.TrimSpace(rt.Image) == "" {
+		return nil, fmt.Errorf("目标 %s 缺少运行镜像名称", target)
+	}
+	if strings.TrimSpace(network.Master) == "" || strings.TrimSpace(network.Interfaces[rank]) == "" {
+		return nil, errors.New("双机光口通信主地址或网卡接口无效")
+	}
+	if err := validateContextLengthValue(settings.ContextLength); err != nil {
+		return nil, err
+	}
+
+	lp := rt.LaunchProfile
+	maxBatched := lp.MaxNumBatchedTokens
+	if maxBatched <= 0 {
+		maxBatched = 8192
+	}
+	maxSeqs := settings.Concurrency
+	if maxSeqs <= 0 {
+		maxSeqs = lp.MaxNumSeqs
+	}
+	if maxSeqs <= 0 {
+		maxSeqs = config.DefaultConcurrency
+	}
+	gpuUtil := budget.GPUMemoryUtilization
+	if gpuUtil <= 0.1 || gpuUtil > 0.95 {
+		gpuUtil = 0.825
+	}
+
+	distInitAddr := fmt.Sprintf("%s:%d", network.Master, config.MasterPort)
+	args := buildSGLangTP2Args(lp, rank, distInitAddr, settings.ContextLength, maxSeqs, maxBatched, gpuUtil)
+
+	serviceName := config.DefaultServiceName
+	if rank == 1 {
+		serviceName = config.WorkerServiceName
+	}
+
+	var out strings.Builder
+	out.WriteString("services:\n")
+	fmt.Fprintf(&out, "  %s:\n", serviceName)
+	fmt.Fprintf(&out, "    image: %s\n", rt.Image)
+	out.WriteString("    pull_policy: never\n")
+	out.WriteString("    restart: unless-stopped\n")
+	out.WriteString("    network_mode: host\n")
+	out.WriteString("    init: true\n")
+	out.WriteString("    gpus: all\n")
+	out.WriteString("    ipc: host\n")
+	out.WriteString("    shm_size: 16gb\n")
+	if network.TMRReady {
+		out.WriteString("    cap_add: [IPC_LOCK, NET_RAW]\n")
+		out.WriteString("    devices:\n      - \"/dev/mgbe_zc:/dev/mgbe_zc\"\n")
+	}
+	out.WriteString("    ulimits:\n      memlock: -1\n      stack: 67108864\n")
+
+	cmdJSON, _ := json.Marshal(args)
+	fmt.Fprintf(&out, "    entrypoint: %s\n", cmdJSON)
+
+	out.WriteString("    volumes:\n")
+	for _, g := range groups {
+		targetPath := g.MountTarget
+		if targetPath == "" {
+			targetPath = "/" + g.Role
+		}
+		mountSpec, _ := json.Marshal(filepath.Join(modelRoot, g.Role) + ":" + targetPath + ":ro")
+		fmt.Fprintf(&out, "      - %s\n", mountSpec)
+	}
+	if network.TMRReady {
+		out.WriteString("      - /opt/tmr:/opt/tmr:ro\n")
+	}
+	fmt.Fprintf(&out, "      - ${LZC_AGENT_CACHE_DIR}/%s/cache:/root/.cache\n", cacheDir)
+	fmt.Fprintf(&out, "      - ${LZC_AGENT_CACHE_DIR}/%s/triton:/root/.triton\n", cacheDir)
+	fmt.Fprintf(&out, "      - ${LZC_AGENT_CACHE_DIR}/%s/nv:/root/.nv\n", cacheDir)
+	if lp.MountHostPtxas {
+		out.WriteString("      - /usr/local/cuda:/usr/local/cuda-host:ro\n")
+	}
+
+	env := map[string]string{
+		"AIPOD_METRICS_PORT":          strconv.Itoa(config.DefaultAPIPort),
+		"PORT":                        strconv.Itoa(config.DefaultAPIPort),
+		"HF_HUB_OFFLINE":              "1",
+		"TRANSFORMERS_OFFLINE":        "1",
+		"TRITON_CACHE_DIR":            "/root/.triton",
+		"CUDA_CACHE_PATH":             "/root/.nv",
+		"VLLM_NO_USAGE_STATS":         "1",
+		"GLOO_SOCKET_IFNAME":          network.Interfaces[rank],
+		"NCCL_SOCKET_IFNAME":          network.Interfaces[rank],
+		"NCCL_ALGO":                   "Ring",
+		"NCCL_PROTO":                  "Simple",
+		"NCCL_BUFFSIZE":               "33554432",
+		"NCCL_MAX_NCHANNELS":          "1",
+		"NCCL_MIN_NCHANNELS":          "1",
+		"NCCL_DEBUG":                  "WARN",
+		"TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
+		"PYTHONPATH":                  "/opt/qwen4-bf16/overlay",
+		"QWEN4_THOR_DFLASH_HOT_VOCAB": "/opt/qwen4-bf16/hot131k.json",
+	}
+	if lp.MountHostPtxas {
+		env["CUDA_HOME"] = "/usr/local/cuda-host"
+		env["PATH"] = "/usr/local/cuda-host/bin:/opt/sglang/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+		env["TRITON_PTXAS_PATH"] = "/usr/local/cuda-host/bin/ptxas"
+		env["TRITON_PTXAS_BLACKWELL_PATH"] = "/usr/local/cuda-host/bin/ptxas"
+	}
+	for k, v := range lp.ExtraEnv {
+		env[k] = v
+	}
+	if network.TMRReady {
+		env["NCCL_NET_PLUGIN"] = "/opt/tmr/libnccl-net-tmr.so"
+		env["QWEN4_TMR_ROCE_AR"] = "1"
+		env["LD_LIBRARY_PATH"] = "/opt/tmr:/usr/local/cuda-host/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64"
+	} else {
+		delete(env, "NCCL_NET_PLUGIN")
+		env["QWEN4_TMR_ROCE_AR"] = "0"
+		env["LD_LIBRARY_PATH"] = "/usr/local/cuda-host/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64"
+	}
+
+	out.WriteString("    environment:\n")
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&out, "      %s: %q\n", k, env[k])
+	}
+
+	if rank == 0 {
+		hcScript := fmt.Sprintf(
+			"import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:%d/v1/models',timeout=5)); assert any(m.get('id')=='%s' for m in d.get('data',[]))",
+			config.DefaultAPIPort, config.PublicModelID,
+		)
+		hcArgs := []string{"CMD", "python3", "-c", hcScript}
+		hcJSON, _ := json.Marshal(hcArgs)
+		fmt.Fprintf(&out, "    healthcheck:\n      test: %s\n      interval: 10s\n      timeout: 10s\n      retries: 18\n      start_period: 20m\n", hcJSON)
+	}
+
+	return []byte(out.String()), nil
+}
+
+func buildSGLangTP2Args(lp RuntimeLaunchProfile, rank int, distInitAddr string, contextLength, maxSeqs, maxBatched int, gpuUtil float64) []string {
+	args := []string{
+		"python3", "-m", "sglang.launch_server",
+		"--model-path", "/model",
+		"--served-model-name", config.PublicModelID,
+		"--host", "0.0.0.0",
+		"--port", strconv.Itoa(config.DefaultAPIPort),
+		"--tp", "2",
+		"--nnodes", "2",
+		"--node-rank", strconv.Itoa(rank),
+		"--dist-init-addr", distInitAddr,
+		"--context-length", strconv.Itoa(contextLength),
+		"--max-running-requests", strconv.Itoa(maxSeqs),
+		"--chunked-prefill-size", strconv.Itoa(maxBatched),
+		"--mem-fraction-static", fmt.Sprintf("%.3g", gpuUtil),
+		"--enable-metrics",
+	}
+	if lp.Quantization != "" {
+		args = append(args, "--quantization", lp.Quantization)
+	}
+	if lp.KVCacheDtype != "" && lp.KVCacheDtype != "auto" {
+		args = append(args, "--kv-cache-dtype", lp.KVCacheDtype)
+	}
+	if lp.ReasoningParser != "" {
+		args = append(args, "--reasoning-parser", lp.ReasoningParser)
+	}
+	if lp.ToolCallParser != "" {
+		args = append(args, "--tool-call-parser", lp.ToolCallParser)
+	}
+	if lp.SpeculativeMethod != "" && lp.NumSpeculativeTokens > 0 {
+		args = append(args,
+			"--speculative-algorithm", strings.ToUpper(lp.SpeculativeMethod),
+			"--speculative-num-draft-tokens", strconv.Itoa(lp.NumSpeculativeTokens),
+		)
+	}
+	args = append(args, lp.ExtraArgs...)
+	return args
 }
 
 func buildVLLMArgs(lp RuntimeLaunchProfile, groups []ModelGroupEntry, contextLength, maxSeqs, maxBatched int, gpuUtil float64, mmLimit string) []string {

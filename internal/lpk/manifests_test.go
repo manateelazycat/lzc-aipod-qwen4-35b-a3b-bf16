@@ -2,6 +2,7 @@ package lpk
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -103,7 +104,7 @@ func TestMultiEngineComposeGenerationAndSanitization(t *testing.T) {
 		`AIPOD_METRICS_PORT: "18146"`,
 		`VLLM_MARLIN_USE_ATOMIC_ADD: "1"`,
 		`--served-model-name","qwen4-35b-a3b-bf16"`,
-		`--gpu-memory-utilization","0.825"`,
+		`--gpu-memory-utilization","0.62"`,
 		`--quantization","modelopt"`,
 		`--mamba-ssm-cache-dtype","bfloat16"`,
 		`\"method\":\"mtp\",\"num_speculative_tokens\":2`,
@@ -264,6 +265,66 @@ func TestEmbeddedManifestsLockedAndMemoryBudgets(t *testing.T) {
 		if _, err := BuildInferenceCompose(target, rt, groups, "/ssd/models/qwen4-bf16", "cache-"+target, settings, budget); err != nil {
 			t.Fatalf("%s BuildInferenceCompose failed: %v", target, err)
 		}
+
+		tmrNet := opticalNetwork{
+			Interfaces: [2]string{"mgbe0_0", "mgbe0_0"},
+			Master:     "10.240.1.1",
+			Rails:      4,
+			TMRReady:   true,
+		}
+		groupsWithDraft := append([]ModelGroupEntry(nil), groups...)
+		hasDraft := false
+		for _, g := range groupsWithDraft {
+			if g.Role == "draft" {
+				hasDraft = true
+				break
+			}
+		}
+		if !hasDraft {
+			groupsWithDraft = append(groupsWithDraft, ModelGroupEntry{
+				Role:        "draft",
+				MountTarget: "/dflash2",
+			})
+		}
+		for rank := 0; rank <= 1; rank++ {
+			tp2Compose, err := BuildTP2InferenceCompose(rank, tmrNet, target, rt, groupsWithDraft, "/ssd/models/qwen4-bf16", "cache-"+target, settings, budget)
+			if err != nil {
+				t.Fatalf("rank %d BuildTP2InferenceCompose(TMR) failed: %v", rank, err)
+			}
+			ts := string(tp2Compose)
+			for _, want := range []string{
+				`NCCL_NET_PLUGIN: "/opt/tmr/libnccl-net-tmr.so"`,
+				`QWEN4_TMR_ROCE_AR: "1"`,
+				`/opt/tmr:/opt/tmr:ro`,
+				`/dev/mgbe_zc:/dev/mgbe_zc`,
+				`"--tp","2","--nnodes","2","--node-rank","` + fmt.Sprintf("%d", rank) + `"`,
+				`"--dist-init-addr","10.240.1.1:29500"`,
+				`"--max-running-requests","16"`,
+				`"/ssd/models/qwen4-bf16/draft:/dflash2:ro"`,
+				`PYTHONPATH: "/opt/qwen4-bf16/overlay"`,
+				`QWEN4_THOR_DFLASH_HOT_VOCAB: "/opt/qwen4-bf16/hot131k.json"`,
+			} {
+				if !strings.Contains(ts, want) {
+					t.Fatalf("rank %d TMR compose missing %q:\n%s", rank, want, ts)
+				}
+			}
+			if rank == 0 && !strings.Contains(ts, "healthcheck:") {
+				t.Fatalf("rank 0 compose missing healthcheck")
+			}
+			if rank == 1 && strings.Contains(ts, "healthcheck:") {
+				t.Fatalf("rank 1 worker compose must not include healthcheck")
+			}
+		}
+
+		tcpNet := tmrNet
+		tcpNet.TMRReady = false
+		tcpCompose, err := BuildTP2InferenceCompose(0, tcpNet, target, rt, groups, "/ssd/models/qwen4-bf16", "cache-"+target, settings, budget)
+		if err != nil {
+			t.Fatalf("BuildTP2InferenceCompose(TCP fallback) failed: %v", err)
+		}
+		if strings.Contains(string(tcpCompose), "NCCL_NET_PLUGIN") || !strings.Contains(string(tcpCompose), `QWEN4_TMR_ROCE_AR: "0"`) {
+			t.Fatalf("TCP fallback compose did not disable TMR properly:\n%s", string(tcpCompose))
+		}
 	}
 
 	// Verify memory budgets on Thor 128 GiB (122 GiB usable)
@@ -272,16 +333,22 @@ func TestEmbeddedManifestsLockedAndMemoryBudgets(t *testing.T) {
 		target      string
 		deviceBytes int64
 		ctx         int
+		wantUtilMin float64
+		wantUtilMax float64
 	}{
-		{"thor-t5000-64k", config.TargetThor, 122 << 30, 65536},
-		{"thor-t5000-131k", config.TargetThor, 122 << 30, 131072},
-		{"thor-t5000-3m", config.TargetThor, 122 << 30, 3145728},
+		{"thor-t5000-64k", config.TargetThor, 122 << 30, 65536, 0.619, 0.65},
+		{"thor-t5000-131k", config.TargetThor, 122 << 30, 131072, 0.619, 0.65},
+		{"thor-t5000-3m", config.TargetThor, 122 << 30, 3145728, 0.70, 0.826},
 	}
 	for _, tc := range budgetCases {
 		b := ComputeMemoryBudget(tc.target, tc.deviceBytes, tc.ctx, m)
 		if b.TotalCapacityTooSmall {
 			t.Fatalf("%s unexpected TotalCapacityTooSmall: %s (required=%d, sysSafety=%d, device=%d)",
 				tc.name, b.CapacityError, b.RequiredBytes, b.SystemSafetyBytes, tc.deviceBytes)
+		}
+		if b.GPUMemoryUtilization < tc.wantUtilMin || b.GPUMemoryUtilization > tc.wantUtilMax {
+			t.Fatalf("%s unexpected GPUMemoryUtilization=%.4f (want %.3f..%.3f)",
+				tc.name, b.GPUMemoryUtilization, tc.wantUtilMin, tc.wantUtilMax)
 		}
 	}
 }

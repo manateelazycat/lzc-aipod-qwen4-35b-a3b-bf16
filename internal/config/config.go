@@ -2,11 +2,14 @@ package config
 
 const (
 	PackageID            = "cloud.lazycat.aipod.qwen4-35b-a3b-bf16"
-	Version              = "0.1.2"
+	Version              = "0.1.3"
+	RuntimeVersion       = "0.1.3"
 	PublicServiceName    = "Qwen 4 35B A3B TP2"
 	PublicModelID        = "qwen4-35b-a3b-bf16"
 	DefaultServiceName   = "qwen4-35b-a3b-bf16"
+	WorkerServiceName    = "qwen4-35b-a3b-bf16-worker"
 	DefaultAPIPort       = 18146
+	MasterPort           = 29500
 	DefaultAPIKey        = "local"
 	DefaultPort          = 8080
 	DefaultBackend       = "http://host.lzcapp:40794"
@@ -26,11 +29,23 @@ const (
 	MaxContextLength     = 3145728
 	DefaultContextLength = 3145728
 	ContextLengthStep    = 1024
-	MaxConcurrency       = 4
+	MinConcurrency       = 1
+	DefaultConcurrency   = 16
+	MaxConcurrency       = 16
+	RequiredDeviceCount  = 2
 	DefaultModelProvider = "modelscope"
+
+	ModeFixed  DeploymentMode = "dual-throughput"
+	ModeCustom DeploymentMode = "custom"
 
 	// Upstream source identity pinned to immutable commit.
 	UpstreamRepository = "Qwen/Qwen4-35B-A3B"
 	UpstreamRevision   = "849378c8db0d4537b7c6731738147378729d8920"
 	UpstreamLicense    = "Apache-2.0"
 )
+
+type DeploymentMode string
+
+func (m DeploymentMode) Valid() bool {
+	return m == "" || m == ModeFixed || m == ModeCustom
+}

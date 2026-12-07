@@ -101,14 +101,16 @@ func ParseRequirementsParams(r *http.Request) (deploymentSettings, error) {
 		}
 	}
 
+	concurrency := config.DefaultConcurrency
 	if vals := q["concurrency"]; len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
 		c, err := parseStrictInt(vals[0], "concurrency")
 		if err != nil {
 			return deploymentSettings{}, err
 		}
-		if c != config.MaxConcurrency {
-			return deploymentSettings{}, fmt.Errorf("concurrency 固定为 %d，不允许修改", config.MaxConcurrency)
+		if c < config.MinConcurrency || c > config.MaxConcurrency {
+			return deploymentSettings{}, fmt.Errorf("concurrency 必须在 %d 到 %d 之间", config.MinConcurrency, config.MaxConcurrency)
 		}
+		concurrency = c
 	}
 
 	ctxLen := config.DefaultContextLength
@@ -138,29 +140,56 @@ func ParseRequirementsParams(r *http.Request) (deploymentSettings, error) {
 
 	return deploymentSettings{
 		ContextLength: ctxLen,
-		Concurrency:   config.MaxConcurrency,
+		Concurrency:   concurrency,
 		ModelProvider: provider,
 	}, nil
 }
 
 func NormalizeDeployRequest(req deployRequest) (deploymentSettings, error) {
-	if m := strings.TrimSpace(req.Mode); m != "" && m != "custom" {
-		return deploymentSettings{}, fmt.Errorf("mode 仅支持 \"custom\"，不支持 %q", req.Mode)
-	}
-
-	if req.Concurrency != nil && *req.Concurrency != config.MaxConcurrency {
-		return deploymentSettings{}, fmt.Errorf("concurrency 固定为 %d，不允许传入 %d", config.MaxConcurrency, *req.Concurrency)
-	}
-	if req.MaxNumSeqs != nil && *req.MaxNumSeqs != config.MaxConcurrency {
-		return deploymentSettings{}, fmt.Errorf("maxNumSeqs 固定为 %d，不允许传入 %d", config.MaxConcurrency, *req.MaxNumSeqs)
+	mode := config.DeploymentMode(strings.TrimSpace(req.Mode))
+	if !mode.Valid() {
+		return deploymentSettings{}, fmt.Errorf("mode 仅支持 %q 或 %q，不支持 %q", config.ModeFixed, config.ModeCustom, req.Mode)
 	}
 
 	for key := range req.Parameters {
 		switch key {
-		case "contextLength", "modelProvider":
+		case "contextLength", "concurrency", "modelProvider":
 		default:
 			return deploymentSettings{}, fmt.Errorf("不支持的模型参数 %q", key)
 		}
+	}
+
+	var topConc *int
+	if req.Concurrency != nil {
+		v := *req.Concurrency
+		topConc = &v
+	}
+	if req.MaxNumSeqs != nil {
+		if topConc != nil && *topConc != *req.MaxNumSeqs {
+			return deploymentSettings{}, errors.New("concurrency 与 maxNumSeqs 不一致")
+		}
+		v := *req.MaxNumSeqs
+		topConc = &v
+	}
+	var nestedConc *int
+	if raw, ok := req.Parameters["concurrency"]; ok {
+		parsed, err := parseStrictInt(raw, "parameters.concurrency")
+		if err != nil {
+			return deploymentSettings{}, err
+		}
+		nestedConc = &parsed
+	}
+	if topConc != nil && nestedConc != nil && *topConc != *nestedConc {
+		return deploymentSettings{}, errors.New("顶层 concurrency 与 parameters.concurrency 不一致")
+	}
+	concurrency := config.DefaultConcurrency
+	if nestedConc != nil {
+		concurrency = *nestedConc
+	} else if topConc != nil {
+		concurrency = *topConc
+	}
+	if concurrency < config.MinConcurrency || concurrency > config.MaxConcurrency {
+		return deploymentSettings{}, fmt.Errorf("concurrency 必须在 %d 到 %d 之间", config.MinConcurrency, config.MaxConcurrency)
 	}
 
 	var topCtx *int
@@ -221,7 +250,7 @@ func NormalizeDeployRequest(req deployRequest) (deploymentSettings, error) {
 
 	return deploymentSettings{
 		ContextLength: ctxLen,
-		Concurrency:   config.MaxConcurrency,
+		Concurrency:   concurrency,
 		ModelProvider: provider,
 	}, nil
 }

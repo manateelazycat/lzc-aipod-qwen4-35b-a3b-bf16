@@ -148,7 +148,8 @@ if os.environ.get("QWEN4_THOR_GDN_NORM_SM110", "0") == "1":
     def _patch_gdn_rmsnorm(mod):
         import ctypes, functools, torch
         cls = getattr(mod, "RMSNorm", None)
-        so_path = "/data/work/qwen4-bf16/overlay/gdn_norm_sm110.so"
+        _OVERLAY_DIR = os.environ.get("QWEN4_BF16_OVERLAY_DIR", "/opt/qwen4-bf16/overlay")
+        so_path = os.path.join(_OVERLAY_DIR, "gdn_norm_sm110.so")
         if cls is None or not os.path.exists(so_path) or getattr(cls.forward_cuda, "_gdn_sm110", False):
             return
         lib = ctypes.CDLL(so_path)
@@ -227,7 +228,8 @@ if os.environ.get("QWEN4_THOR_BF16_MOE_SM110", "0") == "1":
     def _patch_bf16_moe(mod):
         import ctypes, functools, torch
         orig_impl = getattr(mod, "fused_experts_impl", None)
-        tc_so = "/data/work/qwen4-bf16/overlay/bf16_moe_tc_sm110.so"
+        _OVERLAY_DIR = os.environ.get("QWEN4_BF16_OVERLAY_DIR", "/opt/qwen4-bf16/overlay")
+        tc_so = os.path.join(_OVERLAY_DIR, "bf16_moe_tc_sm110.so")
         if orig_impl is None or not os.path.exists(tc_so) or getattr(orig_impl, "_bf16_moe_sm110", False):
             return
         lib = ctypes.CDLL(tc_so)
@@ -343,7 +345,8 @@ if os.environ.get("QWEN4_THOR_SHARED_EXPERT_SM110", "0") == "1":
     def _patch_shared_expert(mod):
         import ctypes, functools, torch
         cls = getattr(mod, "Qwen2MoeSparseMoeBlock", None)
-        so_path = "/data/work/qwen4-bf16/overlay/bf16_shared_expert_sm110.so"
+        _OVERLAY_DIR = os.environ.get("QWEN4_BF16_OVERLAY_DIR", "/opt/qwen4-bf16/overlay")
+        so_path = os.path.join(_OVERLAY_DIR, "bf16_shared_expert_sm110.so")
         if cls is None or not os.path.exists(so_path) or getattr(cls._forward_shared_experts, "_shared_sm110", False):
             return
         lib = ctypes.CDLL(so_path)
@@ -407,7 +410,8 @@ if os.environ.get("QWEN4_THOR_DENSE_TC_SM110", "0") == "1" or os.environ.get("QW
     def _get_dense_lib():
         if _DENSE_LIB[0] is None:
             import ctypes
-            so_path = "/data/work/qwen4-bf16/overlay/bf16_dense_tc_sm110.so"
+            _OVERLAY_DIR = os.environ.get("QWEN4_BF16_OVERLAY_DIR", "/opt/qwen4-bf16/overlay")
+            so_path = os.path.join(_OVERLAY_DIR, "bf16_dense_tc_sm110.so")
             if os.path.exists(so_path):
                 lib = ctypes.CDLL(so_path)
                 lib.bf16_gemm_k2048_tc_out_launch.argtypes = [
