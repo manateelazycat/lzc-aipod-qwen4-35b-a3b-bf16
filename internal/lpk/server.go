@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -1877,6 +1878,27 @@ func (s *Server) resolveHostDeviceAndTarget(ctx context.Context, userID, serial 
 	return HostDevice{}, "", fmt.Errorf("未找到已绑定的算力舱 %s", serial)
 }
 
+func validRecordSerials(rec DeploymentRecord) []string {
+	raw := recordSerials(rec)
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
 func (s *Server) loadState() error {
 	raw, err := os.ReadFile(s.dataPath)
 	if err != nil {
@@ -1892,8 +1914,10 @@ func (s *Server) loadState() error {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return fmt.Errorf("读取部署状态失败: %w", err)
 	}
+	dirty := false
 	for id, pr := range st.Records {
 		if pr == nil {
+			dirty = true
 			continue
 		}
 		rec := pr.DeploymentRecord
@@ -1901,16 +1925,33 @@ func (s *Server) loadState() error {
 		rec.StopExisting = pr.StopExisting
 		rec.StopProtected = pr.StopProtected
 		rec.ProtectedProcessIDs = append([]string(nil), pr.ProtectedProcessIDs...)
+		validSerials := validRecordSerials(rec)
+		if len(validSerials) != config.RequiredDeviceCount {
+			log.Printf("loadState: pruning incompatible legacy deployment record %s (version=%s, status=%s, devices=%d, required=%d)", id, rec.ModelVersion, rec.Status, len(validSerials), config.RequiredDeviceCount)
+			dirty = true
+			continue
+		}
+		if !sameSerialList(rec.SerialNumbers, validSerials) || rec.SerialNumber != validSerials[0] {
+			rec.SerialNumbers = validSerials
+			rec.SerialNumber = validSerials[0]
+			dirty = true
+		}
 		if isRecordActive(rec.Status) {
 			rec.Status = "failed"
 			rec.Stage = "failed"
 			rec.Message = "控制器重启，活动部署已中断，可点击重试恢复"
 			rec.Error = "控制器重启导致进行中的部署中断，可点击重试继续复用已有进度"
+			dirty = true
 		}
 		s.records[id] = &rec
 	}
 	for k, v := range st.PreservedData {
 		s.preservedData[k] = v
+	}
+	if dirty {
+		if err := s.flushLocked(); err != nil {
+			log.Printf("loadState: failed to flush pruned state: %v", err)
+		}
 	}
 	return nil
 }

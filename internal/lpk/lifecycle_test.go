@@ -873,3 +873,136 @@ func sha256Hex(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
 }
+
+func TestLoadStatePrunesLegacySingleDeviceRecordsAndAllowsDualPodRetry(t *testing.T) {
+	setupLifecycleTestFixtures(t)
+	dataDir := t.TempDir()
+
+	mockHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices":
+			writeJSON(w, http.StatusOK, []HostDevice{
+				{SerialNumber: "sn-thor-1", Name: "Thor-1", Model: "NVIDIA Jetson AGX Thor Developer Kit", L4TVersion: "39.2.0", IP: "192.168.1.10", Online: true},
+				{SerialNumber: "sn-thor-2", Name: "Thor-2", Model: "NVIDIA Jetson AGX Thor Developer Kit", L4TVersion: "39.2.0", IP: "192.168.1.11", Online: true},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/capabilities":
+			writeJSON(w, http.StatusOK, HostCapabilities{
+				ProtocolVersion: "1.0",
+				Capabilities: map[string]bool{
+					"artifactDownload":     true,
+					"selectiveProcessStop": true,
+				},
+			})
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer mockHost.Close()
+
+	legacyState := persistedState{
+		Records: map[string]*persistedRecord{
+			"legacy-012-active": {
+				DeploymentRecord: DeploymentRecord{
+					ID:            "legacy-012-active",
+					ModelVersion:  "0.1.2",
+					SerialNumber:  "sn-thor-1",
+					ContextLength: config.DefaultContextLength,
+					Concurrency:   config.DefaultConcurrency,
+					ModelProvider: "modelscope",
+					Status:        "deploying",
+					Stage:         "downloading",
+				},
+				UserID: "u1",
+			},
+			"legacy-012-failed": {
+				DeploymentRecord: DeploymentRecord{
+					ID:            "legacy-012-failed",
+					ModelVersion:  "0.1.2",
+					SerialNumber:  "sn-thor-2",
+					ContextLength: config.DefaultContextLength,
+					Concurrency:   config.DefaultConcurrency,
+					ModelProvider: "modelscope",
+					Status:        "failed",
+					Stage:         "failed",
+					Error:         "控制器重启导致进行中的部署中断，可点击重试继续复用已有进度",
+				},
+				UserID: "u1",
+			},
+			"dual-013-active": {
+				DeploymentRecord: DeploymentRecord{
+					ID:            "dual-013-active",
+					ModelVersion:  "0.1.3",
+					SerialNumber:  "sn-thor-1",
+					SerialNumbers: []string{"sn-thor-1", "sn-thor-2"},
+					ContextLength: config.DefaultContextLength,
+					Concurrency:   config.DefaultConcurrency,
+					ModelProvider: "modelscope",
+					Status:        "deploying",
+					Stage:         "downloading",
+				},
+				UserID: "u1",
+			},
+		},
+		PreservedData: map[string]preservedDataEntry{
+			"u1:sn-thor-1": {UserID: "u1", SerialNumber: "sn-thor-1", Target: config.TargetThor, ServiceID: config.DefaultServiceName},
+		},
+	}
+	raw, err := json.Marshal(legacyState)
+	if err != nil {
+		t.Fatalf("marshal legacyState: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, defaultStateFile), raw, 0o600); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	srv, err := NewServer(mockHost.URL, dataDir)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	listResp := doAPI(t, srv, http.MethodGet, "/api/v1/deployments", "u1", "")
+	if listResp.Code != http.StatusOK {
+		t.Fatalf("GET /deployments failed: %d %s", listResp.Code, listResp.Body.String())
+	}
+	var records []DeploymentRecord
+	if err := json.Unmarshal(listResp.Body.Bytes(), &records); err != nil {
+		t.Fatalf("decode /deployments: %v", err)
+	}
+	if len(records) != 1 || records[0].ID != "dual-013-active" {
+		t.Fatalf("expected only dual-013-active after pruning legacy 0.1.2 records, got %+v", records)
+	}
+	if records[0].Status != "failed" {
+		t.Fatalf("expected interrupted dual record marked failed on restart, got %q", records[0].Status)
+	}
+
+	persistedRaw, err := os.ReadFile(filepath.Join(dataDir, defaultStateFile))
+	if err != nil {
+		t.Fatalf("read persisted state: %v", err)
+	}
+	var persisted persistedState
+	if err := json.Unmarshal(persistedRaw, &persisted); err != nil {
+		t.Fatalf("decode persisted state: %v", err)
+	}
+	if len(persisted.Records) != 1 || persisted.Records["dual-013-active"] == nil {
+		t.Fatalf("expected pruned state flushed to disk, got %+v", persisted.Records)
+	}
+	if len(persisted.PreservedData) != 1 {
+		t.Fatalf("expected preservedData retained after pruning legacy records, got %+v", persisted.PreservedData)
+	}
+
+	retryResp := doAPI(t, srv, http.MethodPost, "/api/v1/deployments/dual-013-active/retry", "u1", "")
+	if retryResp.Code != http.StatusAccepted {
+		t.Fatalf("expected retry on dual-013-active to return 202, got %d (%s)", retryResp.Code, retryResp.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		r := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/dual-013-active", "u1", "")
+		var cur DeploymentRecord
+		_ = json.Unmarshal(r.Body.Bytes(), &cur)
+		if cur.Status == "failed" || cur.Status == "succeeded" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}

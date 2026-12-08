@@ -1,5 +1,2 @@
-0.1.3
-1. 修复双机 TP=2 部署控制器缺陷：启用双 T5000 协同（requiredDevices=2）、4 路光口/TMR 自动配置（/optical/prepare）与先 rank 1 后 rank 0 启动，解决单卡加载全量 105.6 GiB 权重导致显存不足问题。
-2. 发布自包含运行镜像 local/qwen4-35b-a3b-bf16-thor:0.1.3，内置 SM110a BF16 / TMR RDMA / GDN / HC_v3 内核与 131K 均衡热词表。
-3. 补全 RadixArk/Qwen4-35B-A3B-Dflash2 草稿模型清单与纯 BF16 DFlash2 FA4 启动参数，支持按上下文动态调整 --mem-fraction-static。
-4. 修复 models.json 中 tokenizer-compat/tokenizer_config.json 与根目录同名文件扁平化冲突导致的 SHA-256 校验失败，并增加同名文件校验拦截。
+0.1.4
+1. 修复从旧版 0.1.2 单机模板升级至双机 TP=2 后，遗留单机部署记录在重启后被标记为可重试并触发「部署设备数量不符合模型要求」的问题：控制器启动加载状态时自动校验并清理设备数与当前拓扑不匹配的旧遗留记录（保留已有磁盘缓存元数据），同时规范化多机设备列表。

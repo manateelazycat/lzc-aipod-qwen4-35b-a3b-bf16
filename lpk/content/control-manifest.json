@@ -2,10 +2,10 @@
   "schema": "model-host.control-manifest.v1",
   "status": "released",
   "package": "cloud.lazycat.aipod.qwen4-35b-a3b-bf16",
-  "version": "0.1.2",
+  "version": "0.1.4",
   "bundled": true,
   "binaryName": "qwen4-bf16-lpk",
-  "binarySha256": "2cc11a30e1a5bfcb759736579128366cbc0489a4b30e17b4754b22919944a78c",
-  "size": 3094040,
-  "sha256": "968bd102f2af6cd113addf795bcb86070eb9995768033b6f1ce27a815d08574e"
+  "binarySha256": "2d1f1e34e4852b613b4dd464949d0545bdde10385c7f7ba94f8985902f55f80c",
+  "size": 3095524,
+  "sha256": "b1e3f3e7ab0cfee039479c808717e5dcfa60788a38b0b9658247602a982164a6"
 }
