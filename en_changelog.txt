@@ -1,3 +1,7 @@
+0.1.6
+1. Tighten `tmr_bf16_allreduce` GPU fault-flag memory ordering and bounds checks alongside `tmr_ar.py` rail affinity to eliminate TMR fault hangs.
+2. Harden TP=2 Compose network teardown and restart bounds for clean peer convergence.
+
 0.1.5
 1. Fix TP=2 container false-healthy status by probing `/health_generate` alongside `/v1/models` to verify live inference scheduler health.
 2. Fix silent GPU hangs on TMR fault by injecting updated `tmr_bf16_allreduce.so` (`ctrl[C_ERROR]` sub-ms abort) and `tmr_ar.py` fault watchdog for automatic process recovery.

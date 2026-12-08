@@ -1,3 +1,7 @@
+0.1.6
+1. 优化 `tmr_bf16_allreduce` GPU 故障检测内存序与边界校验，消除 TMR 通信异常时的挂死与越界风险，并按 rail 对齐 `tmr_ar.py` 运行时看门狗与绑核隔离。
+2. 收紧 TP=2 Compose 网络策略与停服清理逻辑（停止对端 rank 并收紧重启策略）。
+
 0.1.5
 1. 修复 TP=2 容器健康检查仅探测 `/v1/models` 导致的假健康问题，改为联动 `/health_generate` 验证推理调度器真实存活。
 2. 修复 TMR 通信异常时 GPU 内核忽略 `ctrl[C_ERROR]` 与静默挂死问题，通过内置轻量覆盖层注入新版 `tmr_bf16_allreduce.so` 与 `tmr_ar.py` 看门狗，支持故障亚毫秒级 GPU 中止与容器自动退出恢复。
