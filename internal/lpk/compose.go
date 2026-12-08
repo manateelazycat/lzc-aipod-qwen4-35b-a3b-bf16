@@ -128,6 +128,9 @@ func BuildInferenceCompose(target string, rt RuntimeTargetManifest, groups []Mod
 	out.WriteString("      CUDA_CACHE_PATH: /root/.nv\n")
 	out.WriteString("      VLLM_NO_USAGE_STATS: \"1\"\n")
 	out.WriteString("      OMP_NUM_THREADS: \"8\"\n")
+	if engine == config.EngineSGLang {
+		out.WriteString("      SGLANG_HEALTH_CHECK_TIMEOUT: \"10\"\n")
+	}
 	if lp.MountHostPtxas {
 		out.WriteString("      TRITON_PTXAS_PATH: /usr/local/cuda/bin/ptxas\n")
 		out.WriteString("      TRITON_PTXAS_BLACKWELL_PATH: /usr/local/cuda/bin/ptxas\n")
@@ -144,9 +147,18 @@ func BuildInferenceCompose(target string, rt RuntimeTargetManifest, groups []Mod
 	}
 
 	var hcArgs []string
-	if engine == config.EngineLlamaCpp {
+	hcInterval, hcTimeout, hcRetries := "10s", "10s", 18
+	switch engine {
+	case config.EngineLlamaCpp:
 		hcArgs = []string{"CMD", "/runtime/healthcheck", fmt.Sprintf("http://127.0.0.1:%d/v1/models", config.DefaultAPIPort), config.PublicModelID}
-	} else {
+	case config.EngineSGLang:
+		hcScript := fmt.Sprintf(
+			"import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:%d/v1/models',timeout=5)); assert any(m.get('id')=='%s' for m in d.get('data',[])); r=urllib.request.urlopen('http://127.0.0.1:%d/health_generate',timeout=12); assert r.status==200",
+			config.DefaultAPIPort, config.PublicModelID, config.DefaultAPIPort,
+		)
+		hcArgs = []string{"CMD", "python3", "-c", hcScript}
+		hcInterval, hcTimeout, hcRetries = "15s", "15s", 12
+	default:
 		hcScript := fmt.Sprintf(
 			"import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:%d/v1/models',timeout=5)); assert any(m.get('id')=='%s' for m in d.get('data',[]))",
 			config.DefaultAPIPort, config.PublicModelID,
@@ -154,7 +166,7 @@ func BuildInferenceCompose(target string, rt RuntimeTargetManifest, groups []Mod
 		hcArgs = []string{"CMD", "python3", "-c", hcScript}
 	}
 	hcJSON, _ := json.Marshal(hcArgs)
-	fmt.Fprintf(&out, "    healthcheck:\n      test: %s\n      interval: 10s\n      timeout: 10s\n      retries: 18\n      start_period: 20m\n", hcJSON)
+	fmt.Fprintf(&out, "    healthcheck:\n      test: %s\n      interval: %s\n      timeout: %s\n      retries: %d\n      start_period: 20m\n", hcJSON, hcInterval, hcTimeout, hcRetries)
 
 	return []byte(out.String()), nil
 }
@@ -264,6 +276,7 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 		"TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
 		"PYTHONPATH":                  "/opt/qwen4-bf16/overlay",
 		"QWEN4_THOR_DFLASH_HOT_VOCAB": "/opt/qwen4-bf16/hot131k.json",
+		"SGLANG_HEALTH_CHECK_TIMEOUT": "10",
 	}
 	if lp.MountHostPtxas {
 		env["CUDA_HOME"] = "/usr/local/cuda-host"
@@ -296,12 +309,12 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 
 	if rank == 0 {
 		hcScript := fmt.Sprintf(
-			"import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:%d/v1/models',timeout=5)); assert any(m.get('id')=='%s' for m in d.get('data',[]))",
-			config.DefaultAPIPort, config.PublicModelID,
+			"import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:%d/v1/models',timeout=5)); assert any(m.get('id')=='%s' for m in d.get('data',[])); r=urllib.request.urlopen('http://127.0.0.1:%d/health_generate',timeout=12); assert r.status==200",
+			config.DefaultAPIPort, config.PublicModelID, config.DefaultAPIPort,
 		)
 		hcArgs := []string{"CMD", "python3", "-c", hcScript}
 		hcJSON, _ := json.Marshal(hcArgs)
-		fmt.Fprintf(&out, "    healthcheck:\n      test: %s\n      interval: 10s\n      timeout: 10s\n      retries: 18\n      start_period: 20m\n", hcJSON)
+		fmt.Fprintf(&out, "    healthcheck:\n      test: %s\n      interval: 15s\n      timeout: 15s\n      retries: 12\n      start_period: 20m\n", hcJSON)
 	}
 
 	return []byte(out.String()), nil

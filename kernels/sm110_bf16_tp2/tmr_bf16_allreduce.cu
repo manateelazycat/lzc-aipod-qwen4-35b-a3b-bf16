@@ -90,6 +90,10 @@ __device__ __forceinline__ void fence_sc_sys() { asm volatile("fence.acq_rel.sys
 
 constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 2, C_PEER = 3, C_SLOT_NBYTES = 4, C_HCA = 6;
 
+__device__ __forceinline__ bool tmr_host_faulted(const uint32_t *ctrl) {
+    return ld_relaxed_sys_u32(ctrl + C_ERROR) != 0u;
+}
+
 __device__ __forceinline__ uint4 bf16_sum_pack(uint4 a, uint4 b) {
     uint4 r;
     const __nv_bfloat162 *pa = reinterpret_cast<const __nv_bfloat162 *>(&a);
@@ -140,6 +144,10 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_1cta_kernel(
             flag_base + (((long long)peer * slots + slot) * n_hca + tid) * flag_stride);
         uint64_t polls = 0;
         while (ld_acquire_sys(flag) != seq) {
+            if ((polls & 1023u) == 1023u && tmr_host_faulted(ctrl)) {
+                st_release_gpu(poison, seq);
+                break;
+            }
             if (++polls >= spin_limit) {
                 st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                 st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
@@ -212,6 +220,10 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_multicta_kernel(
                 flag_base + (((long long)peer * slots + slot) * n_hca + tid) * flag_stride);
             uint64_t polls = 0;
             while (ld_acquire_sys(flag) != seq) {
+                if ((polls & 1023u) == 1023u && tmr_host_faulted(ctrl)) {
+                    st_release_gpu(poison, seq);
+                    break;
+                }
                 if (++polls >= spin_limit) {
                     st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                     st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
@@ -331,6 +343,10 @@ __global__ void __launch_bounds__(512) tmr_allgather_multicta_kernel(
                 flag_base + (((long long)peer * slots + slot) * n_hca + tid) * flag_stride);
             uint64_t polls = 0;
             while (ld_acquire_sys(flag) != seq) {
+                if ((polls & 1023u) == 1023u && tmr_host_faulted(ctrl)) {
+                    st_release_gpu(poison, seq);
+                    break;
+                }
                 if (++polls >= spin_limit) {
                     st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                     st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
@@ -460,6 +476,10 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_pipelined_kernel(
                     flag_base + (((long long)peer * slots + slot) * n_hca + tid) * flag_stride);
                 uint64_t polls = 0;
                 while (ld_acquire_sys(flag) != cur_seq) {
+                    if ((polls & 1023u) == 1023u && tmr_host_faulted(ctrl)) {
+                        st_release_gpu(poison, cur_seq);
+                        break;
+                    }
                     if (++polls >= spin_limit) {
                         st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                         st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
@@ -485,6 +505,7 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_pipelined_kernel(
         prev_off = off;
         prev_len = len;
         prev_slot = slot;
+        if (ld_relaxed_gpu(poison) != 0u) break;
     }
 
     // Epilogue: sum final chunk
