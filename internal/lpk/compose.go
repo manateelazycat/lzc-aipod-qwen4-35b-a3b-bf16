@@ -1,6 +1,11 @@
 package lpk
 
 import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,8 +13,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"qwen4-bf16-deployer/internal/config"
+	"qwen4-bf16-deployer/internal/lpk/overlayassets"
 )
 
 func BuildCacheDirectoryName(target string, rt RuntimeTargetManifest, matchedCache *RuntimeCacheEntry, settings deploymentSettings) string {
@@ -100,7 +107,11 @@ func BuildInferenceCompose(target string, rt RuntimeTargetManifest, groups []Mod
 	out.WriteString("    shm_size: 8gb\n")
 	out.WriteString("    ulimits:\n      memlock: -1\n      stack: 67108864\n")
 
-	cmdJSON, _ := json.Marshal(args)
+	wrappedArgs, err := buildTP2OverlayEntrypoint(args)
+	if err != nil {
+		return nil, err
+	}
+	cmdJSON, _ := json.Marshal(wrappedArgs)
 	fmt.Fprintf(&out, "    entrypoint: %s\n", cmdJSON)
 
 	out.WriteString("    volumes:\n")
@@ -235,7 +246,11 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 	}
 	out.WriteString("    ulimits:\n      memlock: -1\n      stack: 67108864\n")
 
-	cmdJSON, _ := json.Marshal(args)
+	wrappedArgs, err := buildTP2OverlayEntrypoint(args)
+	if err != nil {
+		return nil, err
+	}
+	cmdJSON, _ := json.Marshal(wrappedArgs)
 	fmt.Fprintf(&out, "    entrypoint: %s\n", cmdJSON)
 
 	out.WriteString("    volumes:\n")
@@ -500,4 +515,56 @@ func buildLlamaCppArgs(lp RuntimeLaunchProfile, groups []ModelGroupEntry, contex
 	}
 	args = append(args, lp.ExtraArgs...)
 	return args, nil
+}
+
+func encodeOverlayFileSpec(name string, mode string) (string, error) {
+	raw, err := overlayassets.Files.ReadFile(name)
+	if err != nil {
+		return "", fmt.Errorf("read embedded overlay %s: %w", name, err)
+	}
+	sum := sha256.Sum256(raw)
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return "", err
+	}
+	gz.ModTime = time.Unix(0, 0).UTC()
+	if _, err := gz.Write(raw); err != nil {
+		return "", err
+	}
+	if err := gz.Close(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("(%q,%s,%q,%q)", name, mode, hex.EncodeToString(sum[:]), base64.StdEncoding.EncodeToString(buf.Bytes())), nil
+}
+
+func buildTP2OverlayEntrypoint(args []string) ([]string, error) {
+	pySpec, err := encodeOverlayFileSpec("tmr_ar.py", "0o644")
+	if err != nil {
+		return nil, err
+	}
+	soSpec, err := encodeOverlayFileSpec("tmr_bf16_allreduce.so", "0o755")
+	if err != nil {
+		return nil, err
+	}
+	loaderPy := fmt.Sprintf(
+		"import base64,gzip,hashlib,os,sys\n"+
+			"d=os.environ.get('QWEN4_BF16_OVERLAY_DIR','/opt/qwen4-bf16/overlay')\n"+
+			"os.makedirs(d,exist_ok=True)\n"+
+			"for n,m,s,b in [%s,%s]:\n"+
+			" raw=gzip.decompress(base64.b64decode(b))\n"+
+			" assert hashlib.sha256(raw).hexdigest()==s,n\n"+
+			" p=os.path.join(d,n);t=p+'.tmp'\n"+
+			" f=open(t,'wb');f.write(raw);f.close()\n"+
+			" os.chmod(t,m);os.replace(t,p)\n"+
+			"os.execvp(sys.argv[1],sys.argv[1:])",
+		pySpec, soSpec,
+	)
+	if strings.Contains(loaderPy, "$") {
+		return nil, errors.New("overlay loader contains '$' which triggers compose interpolation")
+	}
+	out := make([]string, 0, 3+len(args))
+	out = append(out, "python3", "-c", loaderPy)
+	out = append(out, args...)
+	return out, nil
 }

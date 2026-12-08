@@ -1,2 +1,3 @@
-0.1.4
-1. Fix legacy 0.1.2 single-device deployment records remaining retryable after upgrading to dual-Thor TP=2 and failing with device-count mismatch: prune incompatible legacy records on controller startup while preserving cached model data metadata, and normalize device serial lists.
+0.1.5
+1. Fix TP=2 container false-healthy status by probing `/health_generate` alongside `/v1/models` to verify live inference scheduler health.
+2. Fix silent GPU hangs on TMR fault by injecting updated `tmr_bf16_allreduce.so` (`ctrl[C_ERROR]` sub-ms abort) and `tmr_ar.py` fault watchdog for automatic process recovery.

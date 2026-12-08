@@ -1,5 +1,5 @@
 package: cloud.lazycat.aipod.qwen4-35b-a3b-bf16
-version: 0.1.4
+version: 0.1.5
 name: Qwen 4 35B A3B TP2
 description: Qwen4-35B-A3B 满血 BF16 零量化双机 TP=2 多模态大模型（3M 超长上下文，100GbE TMR + 纯 BF16 DFlash2）
 author: AI Pod
