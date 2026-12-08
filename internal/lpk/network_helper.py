@@ -851,7 +851,7 @@ set -eu
 port=$1
 case "$port" in mgbe[0-3]_0) ;; *) exit 1 ;; esac
 rail=${port#mgbe}; rail=${rail%_0}
-cpus=$(awk 'BEGIN {FS=","} {for(i=1;i<=NF;i++){n=split($i,r,"-");hi=(n==2?r[2]:r[1]);for(c=r[1];c<=hi;c++)if(c!=0)print c}}' /sys/devices/system/cpu/online)
+cpus=$(awk 'BEGIN {FS=","} {for(i=1;i<=NF;i++){n=split($i,r,"-");hi=(n==2?r[2]:r[1]);for(c=r[1];c<=hi;c++)if(c>=1 && c<=5)print c}}' /sys/devices/system/cpu/online)
 count=$(printf '%s\n' "$cpus" | awk 'NF{n++} END{print n+0}')
 [ "$count" -gt 0 ] || exit 1
 printf '1' > "/sys/class/net/$port/threaded"

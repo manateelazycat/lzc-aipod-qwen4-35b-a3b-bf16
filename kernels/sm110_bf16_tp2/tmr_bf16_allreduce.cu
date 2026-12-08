@@ -31,16 +31,6 @@ static inline void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, K kern
 #include <string.h>
 
 namespace {
-__device__ __forceinline__ void pdl_wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-}
-__device__ __forceinline__ void pdl_launch_dependents() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;" :::);
-#endif
-}
 __device__ __forceinline__ uint32_t ld_relaxed_gpu(const uint32_t *p) {
     uint32_t v;
     asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
@@ -151,11 +141,11 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_1cta_kernel(
             if (++polls >= spin_limit) {
                 st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                 st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
-                st_relaxed_sys(ctrl + C_ERROR, seq);
+                st_release_sys(ctrl + C_ERROR, seq);
                 st_release_gpu(poison, seq);
                 break;
             }
-            __nanosleep(12);
+            __nanosleep(polls < 32u ? 1 : 12);
         }
     }
     __syncthreads();
@@ -227,11 +217,11 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_multicta_kernel(
                 if (++polls >= spin_limit) {
                     st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                     st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
-                    st_relaxed_sys(ctrl + C_ERROR, seq);
+                    st_release_sys(ctrl + C_ERROR, seq);
                     st_release_gpu(poison, seq);
                     break;
                 }
-                __nanosleep(12);
+                __nanosleep(polls < 32u ? 1 : 12);
             }
         }
         __syncthreads();
@@ -350,11 +340,11 @@ __global__ void __launch_bounds__(512) tmr_allgather_multicta_kernel(
                 if (++polls >= spin_limit) {
                     st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                     st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
-                    st_relaxed_sys(ctrl + C_ERROR, seq);
+                    st_release_sys(ctrl + C_ERROR, seq);
                     st_release_gpu(poison, seq);
                     break;
                 }
-                __nanosleep(12);
+                __nanosleep(polls < 32u ? 1 : 12);
             }
         }
         __syncthreads();
@@ -483,11 +473,11 @@ __global__ void __launch_bounds__(512) tmr_bf16_allreduce_pipelined_kernel(
                     if (++polls >= spin_limit) {
                         st_relaxed_sys(ctrl + C_PEER, (uint32_t)peer);
                         st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
-                        st_relaxed_sys(ctrl + C_ERROR, cur_seq);
+                        st_release_sys(ctrl + C_ERROR, cur_seq);
                         st_release_gpu(poison, cur_seq);
                         break;
                     }
-                    __nanosleep(12);
+                    __nanosleep(polls < 32u ? 1 : 12);
                 }
             }
             __syncthreads();

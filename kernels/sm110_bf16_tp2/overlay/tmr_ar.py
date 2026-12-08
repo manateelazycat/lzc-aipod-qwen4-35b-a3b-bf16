@@ -194,6 +194,8 @@ class TmrBf16AllReduce:
         if not torch.cuda.is_current_stream_capturing():
             self.check_fault()
         nbytes = inp.numel() * inp.element_size()
+        if nbytes > self.slot_bytes:
+            raise ValueError(f"all_gather payload {nbytes} exceeds TMR slot_bytes {self.slot_bytes}")
         if not inp.is_contiguous():
             inp = inp.contiguous()
         stream = torch.cuda.current_stream(inp.device).cuda_stream
