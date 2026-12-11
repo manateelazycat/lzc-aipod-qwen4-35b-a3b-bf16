@@ -308,13 +308,15 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 		"NCCL_MIN_NCHANNELS":              "1",
 		"NCCL_DEBUG":                      "WARN",
 		"TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
-		"SGLANG_HEALTH_CHECK_TIMEOUT":     "10",
+		"SGLANG_HEALTH_CHECK_TIMEOUT":        "10",
+		"SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH": "0",
 	}
 	if isNVFP4 {
 		env["PYTHONPATH"] = "/opt/qwen4-tp2/overlay"
 		env["QWEN4_BF16_OVERLAY_DIR"] = "/opt/qwen4-tp2/overlay"
 	} else {
 		env["PYTHONPATH"] = "/opt/qwen4-bf16/overlay"
+		env["QWEN4_BF16_OVERLAY_DIR"] = "/opt/qwen4-bf16/overlay"
 		env["QWEN4_THOR_DFLASH_HOT_VOCAB"] = "/opt/qwen4-bf16/hot131k.json"
 	}
 	if lp.MountHostPtxas {
@@ -585,6 +587,10 @@ func encodeOverlayFileSpecAs(srcName, dstName, mode string) (string, error) {
 }
 
 func buildTP2OverlayEntrypoint(args []string) ([]string, error) {
+	scSpec, err := encodeOverlayFileSpecAs("sitecustomize_bf16_tp2.py", "sitecustomize.py", "0o644")
+	if err != nil {
+		return nil, err
+	}
 	pySpec, err := encodeOverlayFileSpec("tmr_ar.py", "0o644")
 	if err != nil {
 		return nil, err
@@ -593,7 +599,7 @@ func buildTP2OverlayEntrypoint(args []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildOverlayLoaderEntrypoint("/opt/qwen4-bf16/overlay", []string{pySpec, soSpec}, args)
+	return buildOverlayLoaderEntrypoint("/opt/qwen4-bf16/overlay", []string{scSpec, pySpec, soSpec}, args)
 }
 
 func buildTP2NVFP4OverlayEntrypoint(args []string) ([]string, error) {

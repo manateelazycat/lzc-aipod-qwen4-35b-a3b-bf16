@@ -2,6 +2,76 @@ import importlib.util
 import os
 import sys
 
+os.environ["SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH"] = "0"
+
+
+def _patch_qsa_prefill_int32(mod):
+    """Ensure FlashAttention varlen cu_seqlens_* are always torch.int32 under QSA prefix-cache reuse."""
+    orig_resolve = getattr(mod, "_resolve_flash_attn_varlen_func", None)
+    if orig_resolve is None or getattr(orig_resolve, "_thor_int32_wrapped", False):
+        return
+    import functools
+
+    @functools.wraps(orig_resolve)
+    def _wrapped_resolve(*args, **kwargs):
+        fa = orig_resolve(*args, **kwargs)
+        if fa is None or getattr(fa, "_thor_int32_guarded", False):
+            return fa
+        import torch
+
+        def _cast_cu(x):
+            if x is not None and hasattr(x, "dtype") and x.dtype != torch.int32:
+                return x.to(torch.int32)
+            return x
+
+        @functools.wraps(fa)
+        def _safe_fa(*fa_args, **fa_kwargs):
+            for k in ("cu_seqlens_q", "cu_seqlens_k", "seqused_q", "seqused_k"):
+                if k in fa_kwargs and fa_kwargs[k] is not None:
+                    fa_kwargs[k] = _cast_cu(fa_kwargs[k])
+            return fa(*fa_args, **fa_kwargs)
+
+        _safe_fa._thor_int32_guarded = True
+        return _safe_fa
+
+    _wrapped_resolve._thor_int32_wrapped = True
+    mod._resolve_flash_attn_varlen_func = _wrapped_resolve
+    sys.stderr.write(f"[qwen4_tp2 pid={os.getpid()}] patched QSA _resolve_flash_attn_varlen_func -> torch.int32 cu_seqlens coercion\n")
+    sys.stderr.flush()
+
+
+_patch_qsa_backend_int32 = _patch_qsa_prefill_int32
+
+
+if "sglang.srt.layers.attention.qwen_sparse_attn_backend" in sys.modules:
+    _patch_qsa_prefill_int32(sys.modules["sglang.srt.layers.attention.qwen_sparse_attn_backend"])
+else:
+    import importlib.abc
+
+    class _QsaInt32Finder(importlib.abc.MetaPathFinder):
+        def __init__(self):
+            self._done = False
+
+        def find_spec(self, fullname, path, target=None):
+            if self._done or fullname != "sglang.srt.layers.attention.qwen_sparse_attn_backend":
+                return None
+            idx = sys.meta_path.index(self)
+            for finder in sys.meta_path[idx + 1:]:
+                sp = finder.find_spec(fullname, path, target)
+                if sp is not None and sp.loader is not None:
+                    orig_exec = sp.loader.exec_module
+
+                    def _exec(m, _orig=orig_exec):
+                        _orig(m)
+                        self._done = True
+                        _patch_qsa_prefill_int32(m)
+
+                    sp.loader.exec_module = _exec
+                    return sp
+            return None
+
+    sys.meta_path.insert(0, _QsaInt32Finder())
+
 _BASE_SC = "/opt/sglang/lib/python3.12/site-packages/sitecustomize.py"
 if os.path.exists(_BASE_SC):
     spec = importlib.util.spec_from_file_location("_base_sitecustomize", _BASE_SC)
