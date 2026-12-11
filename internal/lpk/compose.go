@@ -29,6 +29,9 @@ func BuildCacheDirectoryName(target string, rt RuntimeTargetManifest, matchedCac
 	} else if len(rt.SHA256) >= 12 {
 		idPrefix = strings.ToLower(rt.SHA256[:12])
 	}
+	if v := strings.ToLower(strings.TrimSpace(settings.ModelVariant)); v != "" && v != config.DefaultModelVariant {
+		return fmt.Sprintf("cold-%s-%s-%s-%d-%d", target, v, idPrefix, settings.ContextLength, settings.Concurrency)
+	}
 	return fmt.Sprintf("cold-%s-%s-%d-%d", target, idPrefix, settings.ContextLength, settings.Concurrency)
 }
 
@@ -223,7 +226,15 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 	}
 
 	distInitAddr := fmt.Sprintf("%s:%d", network.Master, config.MasterPort)
-	args := buildSGLangTP2Args(lp, rank, distInitAddr, settings.ContextLength, maxSeqs, maxBatched, gpuUtil)
+	isNVFP4 := strings.EqualFold(strings.TrimSpace(settings.ModelVariant), config.VariantNVFP4Uncensored)
+	modelMount := "/model"
+	for _, g := range groups {
+		if (g.Role == "model" || strings.HasPrefix(g.Role, "model-")) && strings.TrimSpace(g.MountTarget) != "" {
+			modelMount = strings.TrimSpace(g.MountTarget)
+			break
+		}
+	}
+	args := buildSGLangTP2Args(lp, modelMount, rank, distInitAddr, settings.ContextLength, maxSeqs, maxBatched, gpuUtil)
 
 	serviceName := config.DefaultServiceName
 	if rank == 1 {
@@ -248,7 +259,13 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 	}
 	out.WriteString("    ulimits:\n      memlock: -1\n      stack: 67108864\n")
 
-	wrappedArgs, err := buildTP2OverlayEntrypoint(args)
+	var wrappedArgs []string
+	var err error
+	if isNVFP4 {
+		wrappedArgs, err = buildTP2NVFP4OverlayEntrypoint(args)
+	} else {
+		wrappedArgs, err = buildTP2OverlayEntrypoint(args)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -275,25 +292,30 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 	}
 
 	env := map[string]string{
-		"AIPOD_METRICS_PORT":          strconv.Itoa(config.DefaultAPIPort),
-		"PORT":                        strconv.Itoa(config.DefaultAPIPort),
-		"HF_HUB_OFFLINE":              "1",
-		"TRANSFORMERS_OFFLINE":        "1",
-		"TRITON_CACHE_DIR":            "/root/.triton",
-		"CUDA_CACHE_PATH":             "/root/.nv",
-		"VLLM_NO_USAGE_STATS":         "1",
-		"GLOO_SOCKET_IFNAME":          network.Interfaces[rank],
-		"NCCL_SOCKET_IFNAME":          network.Interfaces[rank],
-		"NCCL_ALGO":                   "Ring",
-		"NCCL_PROTO":                  "Simple",
-		"NCCL_BUFFSIZE":               "33554432",
-		"NCCL_MAX_NCHANNELS":          "1",
-		"NCCL_MIN_NCHANNELS":          "1",
-		"NCCL_DEBUG":                  "WARN",
+		"AIPOD_METRICS_PORT":              strconv.Itoa(config.DefaultAPIPort),
+		"PORT":                            strconv.Itoa(config.DefaultAPIPort),
+		"HF_HUB_OFFLINE":                  "1",
+		"TRANSFORMERS_OFFLINE":            "1",
+		"TRITON_CACHE_DIR":                "/root/.triton",
+		"CUDA_CACHE_PATH":                 "/root/.nv",
+		"VLLM_NO_USAGE_STATS":             "1",
+		"GLOO_SOCKET_IFNAME":              network.Interfaces[rank],
+		"NCCL_SOCKET_IFNAME":              network.Interfaces[rank],
+		"NCCL_ALGO":                       "Ring",
+		"NCCL_PROTO":                      "Simple",
+		"NCCL_BUFFSIZE":                   "33554432",
+		"NCCL_MAX_NCHANNELS":              "1",
+		"NCCL_MIN_NCHANNELS":              "1",
+		"NCCL_DEBUG":                      "WARN",
 		"TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
-		"PYTHONPATH":                  "/opt/qwen4-bf16/overlay",
-		"QWEN4_THOR_DFLASH_HOT_VOCAB": "/opt/qwen4-bf16/hot131k.json",
-		"SGLANG_HEALTH_CHECK_TIMEOUT": "10",
+		"SGLANG_HEALTH_CHECK_TIMEOUT":     "10",
+	}
+	if isNVFP4 {
+		env["PYTHONPATH"] = "/opt/qwen4-tp2/overlay"
+		env["QWEN4_BF16_OVERLAY_DIR"] = "/opt/qwen4-tp2/overlay"
+	} else {
+		env["PYTHONPATH"] = "/opt/qwen4-bf16/overlay"
+		env["QWEN4_THOR_DFLASH_HOT_VOCAB"] = "/opt/qwen4-bf16/hot131k.json"
 	}
 	if lp.MountHostPtxas {
 		env["CUDA_HOME"] = "/usr/local/cuda-host"
@@ -337,10 +359,13 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 	return []byte(out.String()), nil
 }
 
-func buildSGLangTP2Args(lp RuntimeLaunchProfile, rank int, distInitAddr string, contextLength, maxSeqs, maxBatched int, gpuUtil float64) []string {
+func buildSGLangTP2Args(lp RuntimeLaunchProfile, modelMount string, rank int, distInitAddr string, contextLength, maxSeqs, maxBatched int, gpuUtil float64) []string {
+	if strings.TrimSpace(modelMount) == "" {
+		modelMount = "/model"
+	}
 	args := []string{
 		"python3", "-m", "sglang.launch_server",
-		"--model-path", "/model",
+		"--model-path", modelMount,
 		"--served-model-name", config.PublicModelID,
 		"--host", "0.0.0.0",
 		"--port", strconv.Itoa(config.DefaultAPIPort),
@@ -353,6 +378,9 @@ func buildSGLangTP2Args(lp RuntimeLaunchProfile, rank int, distInitAddr string, 
 		"--chunked-prefill-size", strconv.Itoa(maxBatched),
 		"--mem-fraction-static", fmt.Sprintf("%.3g", gpuUtil),
 		"--enable-metrics",
+	}
+	if mmLimit := strings.TrimSpace(lp.LimitMMPerPrompt); mmLimit != "" && !hasCLIArg(lp.ExtraArgs, "--limit-mm-data-per-request") {
+		args = append(args, "--limit-mm-data-per-request", mmLimit)
 	}
 	if lp.Quantization != "" {
 		args = append(args, "--quantization", lp.Quantization)
@@ -374,6 +402,18 @@ func buildSGLangTP2Args(lp RuntimeLaunchProfile, rank int, distInitAddr string, 
 	}
 	args = append(args, lp.ExtraArgs...)
 	return args
+}
+
+func hasCLIArg(args []string, flags ...string) bool {
+	for _, arg := range args {
+		trimmed := strings.TrimSpace(arg)
+		for _, flag := range flags {
+			if trimmed == flag || strings.HasPrefix(trimmed, flag+"=") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func buildVLLMArgs(lp RuntimeLaunchProfile, groups []ModelGroupEntry, contextLength, maxSeqs, maxBatched int, gpuUtil float64, mmLimit string) []string {
@@ -520,9 +560,13 @@ func buildLlamaCppArgs(lp RuntimeLaunchProfile, groups []ModelGroupEntry, contex
 }
 
 func encodeOverlayFileSpec(name string, mode string) (string, error) {
-	raw, err := overlayassets.Files.ReadFile(name)
+	return encodeOverlayFileSpecAs(name, name, mode)
+}
+
+func encodeOverlayFileSpecAs(srcName, dstName, mode string) (string, error) {
+	raw, err := overlayassets.Files.ReadFile(srcName)
 	if err != nil {
-		return "", fmt.Errorf("read embedded overlay %s: %w", name, err)
+		return "", fmt.Errorf("read embedded overlay %s: %w", srcName, err)
 	}
 	sum := sha256.Sum256(raw)
 	var buf bytes.Buffer
@@ -537,7 +581,7 @@ func encodeOverlayFileSpec(name string, mode string) (string, error) {
 	if err := gz.Close(); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("(%q,%s,%q,%q)", name, mode, hex.EncodeToString(sum[:]), base64.StdEncoding.EncodeToString(buf.Bytes())), nil
+	return fmt.Sprintf("(%q,%s,%q,%q)", dstName, mode, hex.EncodeToString(sum[:]), base64.StdEncoding.EncodeToString(buf.Bytes())), nil
 }
 
 func buildTP2OverlayEntrypoint(args []string) ([]string, error) {
@@ -549,18 +593,38 @@ func buildTP2OverlayEntrypoint(args []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return buildOverlayLoaderEntrypoint("/opt/qwen4-bf16/overlay", []string{pySpec, soSpec}, args)
+}
+
+func buildTP2NVFP4OverlayEntrypoint(args []string) ([]string, error) {
+	scSpec, err := encodeOverlayFileSpecAs("sitecustomize_nvfp4_tp2.py", "sitecustomize.py", "0o644")
+	if err != nil {
+		return nil, err
+	}
+	pySpec, err := encodeOverlayFileSpec("tmr_ar.py", "0o644")
+	if err != nil {
+		return nil, err
+	}
+	soSpec, err := encodeOverlayFileSpec("tmr_bf16_allreduce.so", "0o755")
+	if err != nil {
+		return nil, err
+	}
+	return buildOverlayLoaderEntrypoint("/opt/qwen4-tp2/overlay", []string{scSpec, pySpec, soSpec}, args)
+}
+
+func buildOverlayLoaderEntrypoint(defaultDir string, specs []string, args []string) ([]string, error) {
 	loaderPy := fmt.Sprintf(
 		"import base64,gzip,hashlib,os,sys\n"+
-			"d=os.environ.get('QWEN4_BF16_OVERLAY_DIR','/opt/qwen4-bf16/overlay')\n"+
+			"d=os.environ.get('QWEN4_BF16_OVERLAY_DIR',%q)\n"+
 			"os.makedirs(d,exist_ok=True)\n"+
-			"for n,m,s,b in [%s,%s]:\n"+
+			"for n,m,s,b in [%s]:\n"+
 			" raw=gzip.decompress(base64.b64decode(b))\n"+
 			" assert hashlib.sha256(raw).hexdigest()==s,n\n"+
 			" p=os.path.join(d,n);t=p+'.tmp'\n"+
 			" f=open(t,'wb');f.write(raw);f.close()\n"+
 			" os.chmod(t,m);os.replace(t,p)\n"+
 			"os.execvp(sys.argv[1],sys.argv[1:])",
-		pySpec, soSpec,
+		defaultDir, strings.Join(specs, ","),
 	)
 	if strings.Contains(loaderPy, "$") {
 		return nil, errors.New("overlay loader contains '$' which triggers compose interpolation")

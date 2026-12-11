@@ -1,17 +1,17 @@
 package: cloud.lazycat.aipod.qwen4-35b-a3b-bf16
-version: 0.1.6
+version: 0.1.7
 name: Qwen 4 35B A3B TP2
-description: Qwen4-35B-A3B 满血 BF16 零量化双机 TP=2 多模态大模型（3M 超长上下文，100GbE TMR + 纯 BF16 DFlash2）
+description: Qwen4-35B-A3B 双机 TP=2 多模态大模型，支持按需选择满血 BF16（最高 3M）或优化后的 NVFP4 未审查版（最高 4M 超长上下文，100GbE TMR + DFlash2）
 author: AI Pod
 license: https://www.apache.org/licenses/LICENSE-2.0
 homepage: https://huggingface.co/Qwen/Qwen4-35B-A3B
 locales:
   zh:
     name: Qwen 4 35B A3B TP2
-    description: Qwen4-35B-A3B 满血 BF16 零量化双机 TP=2 多模态大模型（3M 上下文 / 3.44M KV 池，100GbE TMR + 纯 BF16 DFlash2，AGX Thor SM110 深度优化）
+    description: Qwen4-35B-A3B 双机 TP=2 多模态大模型，支持部署时选择满血 BF16（最高 3M）或优化后的 NVFP4 未审查版（最高 4M 上下文，100GbE TMR + DFlash2，AGX Thor SM110 深度优化）
   en:
     name: Qwen 4 35B A3B TP2
-    description: Qwen4-35B-A3B full-precision BF16 unquantized dual-Thor TP=2 multimodal MoE LLM (3M context / 3.44M KV pool, 100GbE TMR + BF16 DFlash2)
+    description: Qwen4-35B-A3B dual-Thor TP=2 multimodal MoE LLM with selectable full-precision BF16 (up to 3M) or optimized NVFP4 Uncensored variant (up to 4M context, 100GbE TMR + DFlash2)
 permissions:
   required:
     - net.internet

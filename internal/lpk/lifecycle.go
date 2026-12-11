@@ -3,6 +3,8 @@ package lpk
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,23 +98,16 @@ func (s *Server) postHostJSON(ctx context.Context, path string, body any, userID
 	return s.postHostJSONWithClient(ctx, s.client, path, body, userID, result)
 }
 
-func (s *Server) postHostJSONWithClient(ctx context.Context, client *http.Client, path string, body any, userID string, result any) error {
-	resp, err := s.doJSONWithClient(ctx, client, http.MethodPost, s.hostPath(path), body, userID)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return hostResponseError(resp.Status, data)
-	}
-	if result != nil {
-		return json.NewDecoder(resp.Body).Decode(result)
-	}
-	return nil
+type hostHTTPError struct {
+	StatusCode int
+	Message    string
 }
 
-func hostResponseError(status string, data []byte) error {
+func (e *hostHTTPError) Error() string {
+	return e.Message
+}
+
+func hostResponseErrorWithCode(statusCode int, status string, data []byte) error {
 	message := strings.TrimSpace(string(data))
 	var payload struct {
 		Detail string `json:"detail"`
@@ -132,7 +127,31 @@ func hostResponseError(status string, data []byte) error {
 	if message == "" {
 		message = status
 	}
-	return errors.New(SanitizePublicText(message))
+	sanitized := SanitizePublicText(message)
+	if statusCode > 0 {
+		return &hostHTTPError{StatusCode: statusCode, Message: sanitized}
+	}
+	return errors.New(sanitized)
+}
+
+func hostResponseError(status string, data []byte) error {
+	return hostResponseErrorWithCode(0, status, data)
+}
+
+func (s *Server) postHostJSONWithClient(ctx context.Context, client *http.Client, path string, body any, userID string, result any) error {
+	resp, err := s.doJSONWithClient(ctx, client, http.MethodPost, s.hostPath(path), body, userID)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return hostResponseErrorWithCode(resp.StatusCode, resp.Status, data)
+	}
+	if result != nil {
+		return json.NewDecoder(resp.Body).Decode(result)
+	}
+	return nil
 }
 
 func (s *Server) fetchHostCapabilities(ctx context.Context, userID string) (HostCapabilities, error) {
@@ -283,7 +302,11 @@ func (s *Server) deviceRuntimeImageReady(ctx context.Context, serial, userID str
 }
 
 func (s *Server) fetchDeviceModelsStatus(ctx context.Context, serial, userID, target, provider string, verify bool) (ArtifactStatus, map[string][]ArtifactFile, int64, error) {
-	artifacts, total, err := s.manifests.ModelArtifactsForTarget(target, provider)
+	return s.fetchDeviceModelsStatusForVariant(ctx, serial, userID, target, provider, config.DefaultModelVariant, verify)
+}
+
+func (s *Server) fetchDeviceModelsStatusForVariant(ctx context.Context, serial, userID, target, provider, variant string, verify bool) (ArtifactStatus, map[string][]ArtifactFile, int64, error) {
+	artifacts, total, err := s.manifests.ModelArtifactsForTargetAndVariant(target, provider, variant)
 	if err != nil {
 		return ArtifactStatus{}, nil, 0, err
 	}
@@ -648,12 +671,12 @@ func (s *Server) restoreWarmCache(ctx context.Context, serial, userID string, ca
 }
 
 func (s *Server) prepareTargetArtifacts(ctx context.Context, record DeploymentRecord, target string, settings deploymentSettings) (string, string, error) {
-	rt, rtFile, err := s.manifests.RuntimeImageArtifactForTarget(target, settings.ModelProvider)
+	rt, rtFile, err := s.manifests.RuntimeImageArtifactForTargetAndVariant(target, settings.ModelProvider, settings.ModelVariant)
 	if err != nil {
 		return "", "", err
 	}
 
-	modelStatus, artifacts, totalModelBytes, err := s.fetchDeviceModelsStatus(ctx, record.SerialNumber, record.UserID, target, settings.ModelProvider, true)
+	modelStatus, artifacts, totalModelBytes, err := s.fetchDeviceModelsStatusForVariant(ctx, record.SerialNumber, record.UserID, target, settings.ModelProvider, settings.ModelVariant, true)
 	if err != nil {
 		return "", "", fmt.Errorf("检查设备模型文件失败: %w", err)
 	}
@@ -678,7 +701,7 @@ func (s *Server) prepareTargetArtifacts(ctx context.Context, record DeploymentRe
 		return "", "", ctx.Err()
 	}
 
-	modelStatus, artifacts, totalModelBytes, err = s.fetchDeviceModelsStatus(ctx, record.SerialNumber, record.UserID, target, settings.ModelProvider, true)
+	modelStatus, artifacts, totalModelBytes, err = s.fetchDeviceModelsStatusForVariant(ctx, record.SerialNumber, record.UserID, target, settings.ModelProvider, settings.ModelVariant, true)
 	if err != nil {
 		unlock()
 		return "", "", err
@@ -792,7 +815,7 @@ func (s *Server) prepareTargetArtifacts(ctx context.Context, record DeploymentRe
 				uploadedBytes += f.Size
 			}
 		}
-		modelStatus, _, _, err = s.fetchDeviceModelsStatus(ctx, record.SerialNumber, record.UserID, target, settings.ModelProvider, false)
+		modelStatus, _, _, err = s.fetchDeviceModelsStatusForVariant(ctx, record.SerialNumber, record.UserID, target, settings.ModelProvider, settings.ModelVariant, false)
 		if err != nil {
 			return "", "", err
 		}
@@ -843,7 +866,7 @@ func (s *Server) preparePairArtifacts(ctx context.Context, record DeploymentReco
 	if len(devices) != config.RequiredDeviceCount {
 		return nil, "", fmt.Errorf("双机部署需要 %d 台算力舱，当前为 %d 台", config.RequiredDeviceCount, len(devices))
 	}
-	rt, rtFile, err := s.manifests.RuntimeImageArtifactForTarget(target, settings.ModelProvider)
+	rt, rtFile, err := s.manifests.RuntimeImageArtifactForTargetAndVariant(target, settings.ModelProvider, settings.ModelVariant)
 	if err != nil {
 		return nil, "", err
 	}
@@ -855,7 +878,7 @@ func (s *Server) preparePairArtifacts(ctx context.Context, record DeploymentReco
 
 	checkAllDevices := func() error {
 		for i, dev := range devices {
-			st, arts, tot, stErr := s.fetchDeviceModelsStatus(ctx, dev.SerialNumber, record.UserID, target, settings.ModelProvider, true)
+			st, arts, tot, stErr := s.fetchDeviceModelsStatusForVariant(ctx, dev.SerialNumber, record.UserID, target, settings.ModelProvider, settings.ModelVariant, true)
 			if stErr != nil {
 				return fmt.Errorf("检查算力舱 %s 模型文件失败: %w", dev.NameOrSerial(), stErr)
 			}
@@ -1023,7 +1046,7 @@ func (s *Server) preparePairArtifacts(ctx context.Context, record DeploymentReco
 					aggregateTransferredBase += f.Size
 				}
 			}
-			st, _, _, stErr := s.fetchDeviceModelsStatus(ctx, dev.SerialNumber, record.UserID, target, settings.ModelProvider, false)
+			st, _, _, stErr := s.fetchDeviceModelsStatusForVariant(ctx, dev.SerialNumber, record.UserID, target, settings.ModelProvider, settings.ModelVariant, false)
 			if stErr != nil {
 				return nil, "", stErr
 			}
@@ -1133,7 +1156,7 @@ func (s *Server) switchPairResourcesBeforeStart(ctx context.Context, record Depl
 		}
 	}
 
-	rt := s.manifests.Runtimes.Targets[target]
+	rt, _ := s.manifests.RuntimeTargetForTargetAndVariant(target, settings.ModelVariant)
 	remainingDiskNeed := ComputeRequiredDiskBytes(true, 0, rt, nil)
 
 	for i, dev := range devices {
@@ -1150,7 +1173,7 @@ func (s *Server) switchPairResourcesBeforeStart(ctx context.Context, record Depl
 				dev.NameOrSerial(), formatBytesGiB(res.DiskAvailableBytes), formatBytesGiB(remainingDiskNeed))
 		}
 
-		assessment := assessMemoryAndProcesses(target, res, procStatus, settings.ContextLength, s.manifests)
+		assessment := assessMemoryAndProcessesForVariant(target, res, procStatus, settings.ContextLength, settings.ModelVariant, s.manifests)
 		if assessment.totalCapacityInsufficient() {
 			return assessments, fmt.Errorf("%s：%s", dev.NameOrSerial(), assessment.insufficientMemoryMessage())
 		}
@@ -1240,7 +1263,7 @@ func (s *Server) switchResourcesBeforeStart(ctx context.Context, record Deployme
 	}
 
 	if res.DiskAvailableKnown {
-		rt := s.manifests.Runtimes.Targets[target]
+		rt, _ := s.manifests.RuntimeTargetForTargetAndVariant(target, settings.ModelVariant)
 		remainingDiskNeed := ComputeRequiredDiskBytes(true, 0, rt, nil)
 		if res.DiskAvailableBytes < remainingDiskNeed {
 			return memoryAssessment{}, fmt.Errorf("启动前复核算力舱磁盘空间不足：剩余 %s，启动及编译缓存需至少 %s",
@@ -1248,7 +1271,7 @@ func (s *Server) switchResourcesBeforeStart(ctx context.Context, record Deployme
 		}
 	}
 
-	assessment := assessMemoryAndProcesses(target, res, procStatus, settings.ContextLength, s.manifests)
+	assessment := assessMemoryAndProcessesForVariant(target, res, procStatus, settings.ContextLength, settings.ModelVariant, s.manifests)
 	if assessment.totalCapacityInsufficient() {
 		return assessment, errors.New(assessment.insufficientMemoryMessage())
 	}
@@ -1476,6 +1499,248 @@ func (s *Server) applyServiceProgress(recordID string, st HostServiceDeployStatu
 	})
 }
 
+func (s *Server) stopPairServicesWithRetry(serials []string, userID string) error {
+	backoffs := []time.Duration{0, time.Second, 2 * time.Second}
+	var lastErr error
+	for _, wait := range backoffs {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), processStopTimeout)
+		lastErr = s.stopPairServices(stopCtx, serials, userID)
+		stopCancel()
+		if lastErr == nil || !isTransientHostError(lastErr) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
+func (s *Server) hostSupportsAsyncDeploy(ctx context.Context, userID string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	caps, err := s.fetchHostCapabilities(probeCtx, userID)
+	if err != nil {
+		return false
+	}
+	return caps.Capabilities["asyncServiceDeploy"]
+}
+
+func isTransientHostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var httpErr *hostHTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "502 bad gateway") ||
+		strings.Contains(msg, "503 service unavailable") ||
+		strings.Contains(msg, "504 gateway timeout")
+}
+
+func (s *Server) submitAsyncDeployWithRetry(ctx context.Context, serial string, req DeployServiceRequest, userID string) (DeployServiceResponse, error) {
+	backoffs := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second}
+	path := "/devices/" + url.PathEscape(serial) + "/services/deploy"
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		var resp DeployServiceResponse
+		err := s.postHostJSONWithClient(ctx, s.client, path, req, userID, &resp)
+		if err == nil {
+			if strings.TrimSpace(resp.DeployID) == "" {
+				resp.DeployID = req.DeployID
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if !isTransientHostError(err) || attempt == len(backoffs) {
+			return DeployServiceResponse{}, err
+		}
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return DeployServiceResponse{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return DeployServiceResponse{}, lastErr
+}
+
+func (s *Server) fetchServiceDeployProgress(ctx context.Context, serial, serviceID, userID string) (HostServiceDeployStatus, bool, error) {
+	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serial)+"/services/progress?serviceId="+url.QueryEscape(serviceID)), nil, userID)
+	if err != nil {
+		return HostServiceDeployStatus{}, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return HostServiceDeployStatus{}, false, hostResponseErrorWithCode(resp.StatusCode, resp.Status, body)
+	}
+	var st HostServiceDeployStatus
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st); err != nil {
+		return HostServiceDeployStatus{}, false, err
+	}
+	return st, true, nil
+}
+
+func serviceDeployStatusRuntimeFailure(st HostServiceDeployStatus) error {
+	if st.OOMKilled {
+		return fmt.Errorf("容器发生 OOMKilled (state=%s, exitCode=%d)", st.State, st.ExitCode)
+	}
+	state := strings.ToLower(strings.TrimSpace(st.State))
+	if state == "exited" || state == "dead" || state == "removing" || state == "notinstall" {
+		return fmt.Errorf("容器未运行 (state=%s, exitCode=%d)", st.State, st.ExitCode)
+	}
+	if st.ExitCode != 0 {
+		return fmt.Errorf("容器退出码非零 (state=%s, exitCode=%d)", st.State, st.ExitCode)
+	}
+	return nil
+}
+
+func newDeployAttemptID(recordID string) string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("%s-%d", recordID, time.Now().UnixNano())
+	}
+	return recordID + "-" + hex.EncodeToString(raw[:])
+}
+
+func (s *Server) checkAsyncDeployProgressFailure(ctx context.Context, serial, serviceID, deployID, userID string, started time.Time) error {
+	st, ok, err := s.fetchServiceDeployProgress(ctx, serial, serviceID, userID)
+	if err != nil || !ok {
+		return nil
+	}
+	if deployID != "" && st.DeployID != "" && st.DeployID != deployID {
+		return nil
+	}
+	lowerStage := strings.ToLower(strings.TrimSpace(st.Stage))
+	lowerStatus := strings.ToLower(strings.TrimSpace(st.Status))
+	if lowerStage == "failed" || lowerStatus == "failed" || lowerStage == "canceled" || lowerStage == "cancelled" || lowerStatus == "canceled" || lowerStatus == "cancelled" {
+		if deployID != "" && st.DeployID != deployID && st.FinishedAt > 0 && st.FinishedAt < started.Unix()-30 {
+			return nil
+		}
+		msg := strings.TrimSpace(st.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(st.Message)
+		}
+		if msg == "" {
+			msg = "容器启动或模型加载失败"
+		}
+		return errors.New(SanitizePublicText(msg))
+	}
+	if (lowerStage == "completed" || lowerStage == "complete" || lowerStatus == "completed" || lowerStatus == "complete") &&
+		((deployID != "" && st.DeployID == deployID) || (st.DeployID == "" && st.FinishedAt >= started.Unix()-2)) {
+		if rtErr := serviceDeployStatusRuntimeFailure(st); rtErr != nil {
+			return rtErr
+		}
+	}
+	return nil
+}
+
+func (s *Server) waitAsyncServiceDeploy(
+	ctx context.Context,
+	record DeploymentRecord,
+	serial, serviceID, deployID string,
+	peerSerial, peerServiceID, peerDeployID string,
+	started time.Time,
+	seq *startupPhaseSequencer,
+) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	checkOnce := func() (done bool, err error) {
+		if peerSerial != "" {
+			if diag := s.checkAsyncDeployProgressFailure(ctx, peerSerial, peerServiceID, peerDeployID, record.UserID, started); diag != nil {
+				return true, fmt.Errorf("Rank 1 工作节点异常: %w", diag)
+			}
+		}
+		st, ok, fetchErr := s.fetchServiceDeployProgress(ctx, serial, serviceID, record.UserID)
+		if fetchErr != nil || !ok {
+			stage, msg, pct, phasePct := mapElapsedStartupPhase(time.Since(started))
+			est := HostServiceDeployStatus{
+				ServiceID:         serviceID,
+				Stage:             stage,
+				Status:            "estimated",
+				Progress:          pct,
+				AggregateProgress: true,
+				PhaseProgress:     phasePct,
+				Estimated:         true,
+				Message:           msg,
+			}
+			if seq != nil {
+				seq.Publish(est)
+			} else {
+				s.applyServiceProgress(record.ID, est, started)
+			}
+			return false, nil
+		}
+		if deployID != "" && st.DeployID != "" && st.DeployID != deployID {
+			return false, nil
+		}
+		lowerStage := strings.ToLower(strings.TrimSpace(st.Stage))
+		lowerStatus := strings.ToLower(strings.TrimSpace(st.Status))
+		if lowerStage == "failed" || lowerStatus == "failed" || lowerStage == "canceled" || lowerStage == "cancelled" || lowerStatus == "canceled" || lowerStatus == "cancelled" {
+			msg := strings.TrimSpace(st.Error)
+			if msg == "" {
+				msg = strings.TrimSpace(st.Message)
+			}
+			if msg == "" {
+				msg = "容器启动或模型加载失败"
+			}
+			return true, errors.New(SanitizePublicText(msg))
+		}
+		isCompleted := lowerStage == "completed" || lowerStage == "complete" || lowerStatus == "completed" || lowerStatus == "complete"
+		idMatched := (deployID != "" && st.DeployID == deployID) || (st.DeployID == "" && st.FinishedAt >= started.Unix()-2)
+		if isCompleted && idMatched {
+			if rtErr := serviceDeployStatusRuntimeFailure(st); rtErr != nil {
+				return true, rtErr
+			}
+			return true, nil
+		}
+		if seq != nil {
+			seq.Publish(st)
+		} else {
+			s.applyServiceProgress(record.ID, st, started)
+		}
+		return false, nil
+	}
+
+	if done, err := checkOnce(); done {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if done, err := checkOnce(); done {
+				return err
+			}
+		}
+	}
+}
+
 func (s *Server) deployPairAndWaitHealthy(ctx context.Context, record DeploymentRecord, devices []Device, primaryCompose, workerCompose []byte) error {
 	if len(devices) != config.RequiredDeviceCount {
 		return fmt.Errorf("双机启动需要 %d 台算力舱，当前为 %d 台", config.RequiredDeviceCount, len(devices))
@@ -1498,19 +1763,49 @@ func (s *Server) deployPairAndWaitHealthy(ctx context.Context, record Deployment
 		return err
 	}
 
+	useAsync := s.hostSupportsAsyncDeploy(startCtx, record.UserID)
+	workerDeployID := ""
+	primaryDeployID := ""
+	if useAsync {
+		attemptID := newDeployAttemptID(record.ID)
+		workerDeployID = attemptID + "-r1"
+		primaryDeployID = attemptID + "-r0"
+	}
+
+	pairSerials := []string{devices[0].SerialNumber, devices[1].SerialNumber}
+	stopPairOnError := func() {
+		_ = s.stopPairServicesWithRetry(pairSerials, record.UserID)
+	}
+
 	workerReq := DeployServiceRequest{
 		ServiceID:      config.WorkerServiceName,
 		OwnerPackageID: config.PackageID,
 		Compose:        string(workerCompose),
 		ForceRecreate:  false,
 		DirOverWrite:   true,
+		Async:          useAsync,
+		DeployID:       workerDeployID,
 	}
-	workerErr := s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(devices[1].SerialNumber)+"/services/deploy", workerReq, record.UserID, nil)
-	if workerErr != nil {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), processStopTimeout)
-		_ = s.stopPairServices(stopCtx, []string{devices[0].SerialNumber, devices[1].SerialNumber}, record.UserID)
-		stopCancel()
-		return errors.New(s.collectDeployFailureDiagnosticForService(devices[1].SerialNumber, config.WorkerServiceName, record.UserID, workerErr))
+	if useAsync {
+		startedWorker := time.Now()
+		resp, workerErr := s.submitAsyncDeployWithRetry(startCtx, devices[1].SerialNumber, workerReq, record.UserID)
+		if workerErr != nil {
+			stopPairOnError()
+			return errors.New(s.collectDeployFailureDiagnosticForService(devices[1].SerialNumber, config.WorkerServiceName, record.UserID, workerErr))
+		}
+		if resp.DeployID != "" {
+			workerDeployID = resp.DeployID
+		}
+		if err := s.waitAsyncServiceDeploy(startCtx, record, devices[1].SerialNumber, config.WorkerServiceName, workerDeployID, "", "", "", startedWorker, nil); err != nil {
+			stopPairOnError()
+			return fmt.Errorf("Rank 1 工作节点异常: %w", err)
+		}
+	} else {
+		workerErr := s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(devices[1].SerialNumber)+"/services/deploy", workerReq, record.UserID, nil)
+		if workerErr != nil {
+			stopPairOnError()
+			return errors.New(s.collectDeployFailureDiagnosticForService(devices[1].SerialNumber, config.WorkerServiceName, record.UserID, workerErr))
+		}
 	}
 
 	started := time.Now()
@@ -1532,41 +1827,51 @@ func (s *Server) deployPairAndWaitHealthy(ctx context.Context, record Deployment
 		Compose:        string(primaryCompose),
 		ForceRecreate:  false,
 		DirOverWrite:   true,
+		Async:          useAsync,
+		DeployID:       primaryDeployID,
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(devices[0].SerialNumber)+"/services/deploy", primaryReq, record.UserID, nil)
-	}()
-
-	pairSerials := []string{devices[0].SerialNumber, devices[1].SerialNumber}
-	stopPairOnError := func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), processStopTimeout)
-		_ = s.stopPairServices(stopCtx, pairSerials, record.UserID)
-		stopCancel()
-	}
-
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-
-PairDeployLoop:
-	for {
-		select {
-		case err := <-done:
-			if err != nil {
-				stopPairOnError()
-				return errors.New(s.collectDeployFailureDiagnosticForService(devices[0].SerialNumber, config.DefaultServiceName, record.UserID, err))
-			}
-			break PairDeployLoop
-		case <-ticker.C:
-			if diag := s.checkFatalServiceProgressForService(startCtx, devices[1].SerialNumber, config.WorkerServiceName, record.UserID, started); diag != nil {
-				stopPairOnError()
-				return fmt.Errorf("Rank 1 工作节点异常: %w", diag)
-			}
-			s.pollServiceDeployProgressIntoSequencer(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started, seq)
-		case <-startCtx.Done():
+	if useAsync {
+		resp, err := s.submitAsyncDeployWithRetry(startCtx, devices[0].SerialNumber, primaryReq, record.UserID)
+		if err != nil {
 			stopPairOnError()
-			return startCtx.Err()
+			return errors.New(s.collectDeployFailureDiagnosticForService(devices[0].SerialNumber, config.DefaultServiceName, record.UserID, err))
+		}
+		if resp.DeployID != "" {
+			primaryDeployID = resp.DeployID
+		}
+		if err := s.waitAsyncServiceDeploy(startCtx, record, devices[0].SerialNumber, config.DefaultServiceName, primaryDeployID, devices[1].SerialNumber, config.WorkerServiceName, workerDeployID, started, seq); err != nil {
+			stopPairOnError()
+			return err
+		}
+	} else {
+		done := make(chan error, 1)
+		go func() {
+			done <- s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(devices[0].SerialNumber)+"/services/deploy", primaryReq, record.UserID, nil)
+		}()
+
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+	PairDeployLoop:
+		for {
+			select {
+			case err := <-done:
+				if err != nil {
+					stopPairOnError()
+					return errors.New(s.collectDeployFailureDiagnosticForService(devices[0].SerialNumber, config.DefaultServiceName, record.UserID, err))
+				}
+				break PairDeployLoop
+			case <-ticker.C:
+				if diag := s.checkFatalServiceProgressForService(startCtx, devices[1].SerialNumber, config.WorkerServiceName, record.UserID, started); diag != nil {
+					stopPairOnError()
+					return fmt.Errorf("Rank 1 工作节点异常: %w", diag)
+				}
+				s.pollServiceDeployProgressIntoSequencer(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started, seq)
+			case <-startCtx.Done():
+				stopPairOnError()
+				return startCtx.Err()
+			}
 		}
 	}
 
@@ -1580,13 +1885,24 @@ PairDeployLoop:
 			seq.Finish()
 			return nil
 		}
-		if diag := s.checkFatalServiceProgressForService(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started); diag != nil {
-			stopPairOnError()
-			return diag
-		}
-		if diag := s.checkFatalServiceProgressForService(startCtx, devices[1].SerialNumber, config.WorkerServiceName, record.UserID, started); diag != nil {
-			stopPairOnError()
-			return fmt.Errorf("Rank 1 工作节点异常: %w", diag)
+		if useAsync {
+			if diag := s.checkAsyncDeployProgressFailure(startCtx, devices[0].SerialNumber, config.DefaultServiceName, primaryDeployID, record.UserID, started); diag != nil {
+				stopPairOnError()
+				return diag
+			}
+			if diag := s.checkAsyncDeployProgressFailure(startCtx, devices[1].SerialNumber, config.WorkerServiceName, workerDeployID, record.UserID, started); diag != nil {
+				stopPairOnError()
+				return fmt.Errorf("Rank 1 工作节点异常: %w", diag)
+			}
+		} else {
+			if diag := s.checkFatalServiceProgressForService(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started); diag != nil {
+				stopPairOnError()
+				return diag
+			}
+			if diag := s.checkFatalServiceProgressForService(startCtx, devices[1].SerialNumber, config.WorkerServiceName, record.UserID, started); diag != nil {
+				stopPairOnError()
+				return fmt.Errorf("Rank 1 工作节点异常: %w", diag)
+			}
 		}
 		s.pollServiceDeployProgressIntoSequencer(startCtx, devices[0].SerialNumber, config.DefaultServiceName, record.UserID, started, seq)
 
@@ -1645,36 +1961,58 @@ func (s *Server) deployAndWaitHealthy(ctx context.Context, record DeploymentReco
 		return err
 	}
 
+	useAsync := s.hostSupportsAsyncDeploy(startCtx, record.UserID)
+	deployID := ""
+	if useAsync {
+		deployID = newDeployAttemptID(record.ID) + "-s0"
+	}
+
 	deployReq := DeployServiceRequest{
 		ServiceID:      config.DefaultServiceName,
 		OwnerPackageID: config.PackageID,
 		Compose:        string(compose),
 		ForceRecreate:  false,
 		DirOverWrite:   true,
+		Async:          useAsync,
+		DeployID:       deployID,
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(record.SerialNumber)+"/services/deploy", deployReq, record.UserID, nil)
-	}()
-
 	started := time.Now()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	if useAsync {
+		resp, err := s.submitAsyncDeployWithRetry(startCtx, record.SerialNumber, deployReq, record.UserID)
+		if err != nil {
+			detail := s.collectDeployFailureDiagnostic(record.SerialNumber, record.UserID, err)
+			return errors.New(detail)
+		}
+		if resp.DeployID != "" {
+			deployID = resp.DeployID
+		}
+		if err := s.waitAsyncServiceDeploy(startCtx, record, record.SerialNumber, config.DefaultServiceName, deployID, "", "", "", started, nil); err != nil {
+			return err
+		}
+	} else {
+		done := make(chan error, 1)
+		go func() {
+			done <- s.postHostJSONWithClient(startCtx, s.deploymentClient, "/devices/"+url.PathEscape(record.SerialNumber)+"/services/deploy", deployReq, record.UserID, nil)
+		}()
 
-DeployWaitLoop:
-	for {
-		select {
-		case err := <-done:
-			if err != nil {
-				detail := s.collectDeployFailureDiagnostic(record.SerialNumber, record.UserID, err)
-				return errors.New(detail)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+	DeployWaitLoop:
+		for {
+			select {
+			case err := <-done:
+				if err != nil {
+					detail := s.collectDeployFailureDiagnostic(record.SerialNumber, record.UserID, err)
+					return errors.New(detail)
+				}
+				break DeployWaitLoop
+			case <-ticker.C:
+				s.pollServiceDeployProgress(startCtx, record, started)
+			case <-startCtx.Done():
+				return startCtx.Err()
 			}
-			break DeployWaitLoop
-		case <-ticker.C:
-			s.pollServiceDeployProgress(startCtx, record, started)
-		case <-startCtx.Done():
-			return startCtx.Err()
 		}
 	}
 
@@ -1687,8 +2025,14 @@ DeployWaitLoop:
 		if err == nil && h.Healthy && responseContainsPublicModel(h.Body) {
 			return nil
 		}
-		if diag := s.checkFatalServiceProgress(startCtx, record.SerialNumber, record.UserID, started); diag != nil {
-			return diag
+		if useAsync {
+			if diag := s.checkAsyncDeployProgressFailure(startCtx, record.SerialNumber, config.DefaultServiceName, deployID, record.UserID, started); diag != nil {
+				return diag
+			}
+		} else {
+			if diag := s.checkFatalServiceProgress(startCtx, record.SerialNumber, record.UserID, started); diag != nil {
+				return diag
+			}
 		}
 		s.pollServiceDeployProgress(startCtx, record, started)
 

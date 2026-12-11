@@ -21,6 +21,7 @@ type deployRequest struct {
 	MaxNumSeqs          *int           `json:"maxNumSeqs"`
 	MaxModelLen         *int           `json:"maxModelLen"`
 	ModelProvider       string         `json:"modelProvider"`
+	ModelVariant        string         `json:"modelVariant"`
 	Parameters          map[string]any `json:"parameters"`
 	StopExisting        bool           `json:"stopExisting"`
 	AutoStart           *bool          `json:"autoStart,omitempty"`
@@ -38,6 +39,7 @@ type deploymentSettings struct {
 	ContextLength int
 	Concurrency   int
 	ModelProvider string
+	ModelVariant  string
 }
 
 func validateContextLengthValue(v int) error {
@@ -59,6 +61,17 @@ func normalizeModelProvider(raw string) (string, error) {
 		return "", errors.New("modelProvider 仅支持 modelscope 或 huggingface")
 	}
 	return p, nil
+}
+
+func normalizeModelVariant(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return config.DefaultModelVariant, nil
+	}
+	if v != config.VariantBF16 && v != config.VariantNVFP4Uncensored {
+		return "", fmt.Errorf("modelVariant 仅支持 %s 或 %s", config.VariantBF16, config.VariantNVFP4Uncensored)
+	}
+	return v, nil
 }
 
 func parseStrictInt(v any, field string) (int, error) {
@@ -95,15 +108,23 @@ func ParseRequirementsParams(r *http.Request) (deploymentSettings, error) {
 	q := r.URL.Query()
 	for key := range q {
 		switch key {
-		case "serialNumber", "autoStart", "contextLength", "maxModelLen", "modelProvider", "concurrency":
+		case "serialNumber", "autoStart", "contextLength", "maxModelLen", "modelProvider", "modelVariant", "concurrency", "maxNumSeqs":
 		default:
 			return deploymentSettings{}, fmt.Errorf("不支持的查询参数 %q", key)
 		}
 	}
 
 	concurrency := config.DefaultConcurrency
-	if vals := q["concurrency"]; len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
-		c, err := parseStrictInt(vals[0], "concurrency")
+	rawConc := strings.TrimSpace(q.Get("concurrency"))
+	rawMaxSeqs := strings.TrimSpace(q.Get("maxNumSeqs"))
+	if rawConc != "" && rawMaxSeqs != "" && rawConc != rawMaxSeqs {
+		return deploymentSettings{}, errors.New("concurrency 与 maxNumSeqs 参数不一致")
+	}
+	if rawConc == "" {
+		rawConc = rawMaxSeqs
+	}
+	if rawConc != "" {
+		c, err := parseStrictInt(rawConc, "concurrency")
 		if err != nil {
 			return deploymentSettings{}, err
 		}
@@ -137,23 +158,28 @@ func ParseRequirementsParams(r *http.Request) (deploymentSettings, error) {
 	if err != nil {
 		return deploymentSettings{}, err
 	}
+	variant, err := normalizeModelVariant(q.Get("modelVariant"))
+	if err != nil {
+		return deploymentSettings{}, err
+	}
 
 	return deploymentSettings{
 		ContextLength: ctxLen,
 		Concurrency:   concurrency,
 		ModelProvider: provider,
+		ModelVariant:  variant,
 	}, nil
 }
 
 func NormalizeDeployRequest(req deployRequest) (deploymentSettings, error) {
 	mode := config.DeploymentMode(strings.TrimSpace(req.Mode))
 	if !mode.Valid() {
-		return deploymentSettings{}, fmt.Errorf("mode 仅支持 %q 或 %q，不支持 %q", config.ModeFixed, config.ModeCustom, req.Mode)
+		return deploymentSettings{}, fmt.Errorf("mode 仅支持 %q、%q、%q 或 %q，不支持 %q", config.ModeFixed, config.ModeCustom, config.VariantBF16, config.VariantNVFP4Uncensored, req.Mode)
 	}
 
 	for key := range req.Parameters {
 		switch key {
-		case "contextLength", "concurrency", "modelProvider":
+		case "contextLength", "concurrency", "modelProvider", "modelVariant":
 		default:
 			return deploymentSettings{}, fmt.Errorf("不支持的模型参数 %q", key)
 		}
@@ -248,10 +274,42 @@ func NormalizeDeployRequest(req deployRequest) (deploymentSettings, error) {
 		return deploymentSettings{}, err
 	}
 
+	topVariant := strings.TrimSpace(req.ModelVariant)
+	nestedVariant := ""
+	if raw, ok := req.Parameters["modelVariant"]; ok {
+		str, ok := raw.(string)
+		if !ok {
+			return deploymentSettings{}, errors.New("parameters.modelVariant 必须为字符串")
+		}
+		nestedVariant = strings.TrimSpace(str)
+	}
+	if topVariant != "" && nestedVariant != "" && !strings.EqualFold(topVariant, nestedVariant) {
+		return deploymentSettings{}, errors.New("顶层 modelVariant 与 parameters.modelVariant 不一致")
+	}
+	selectedVariant := nestedVariant
+	if selectedVariant == "" {
+		selectedVariant = topVariant
+	}
+	modeVariant := ""
+	if string(mode) == config.VariantBF16 || string(mode) == config.VariantNVFP4Uncensored {
+		modeVariant = string(mode)
+	}
+	if selectedVariant != "" && modeVariant != "" && !strings.EqualFold(selectedVariant, modeVariant) {
+		return deploymentSettings{}, errors.New("mode 与 modelVariant 参数不一致")
+	}
+	if selectedVariant == "" {
+		selectedVariant = modeVariant
+	}
+	variant, err := normalizeModelVariant(selectedVariant)
+	if err != nil {
+		return deploymentSettings{}, err
+	}
+
 	return deploymentSettings{
 		ContextLength: ctxLen,
 		Concurrency:   concurrency,
 		ModelProvider: provider,
+		ModelVariant:  variant,
 	}, nil
 }
 

@@ -303,7 +303,7 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 		rawRT := s.manifests.Runtimes.Targets[config.TargetThor]
 		defaultRT = toRuntimeImageDescriptor(rawRT)
 	}
-	for _, target := range []string{config.TargetThor, config.TargetOrinJP7, config.TargetOrinJP6} {
+	for _, target := range []string{config.TargetThor, config.TargetThor + "-" + config.VariantNVFP4Uncensored, config.TargetOrinJP7, config.TargetOrinJP6} {
 		if rt, ok := s.manifests.Runtimes.Targets[target]; ok {
 			runtimeImages[target] = toRuntimeImageDescriptor(rt)
 		}
@@ -377,7 +377,19 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 				Max:         config.MaxContextLength,
 				Step:        config.ContextLengthStep,
 				Fixed:       false,
-				Description: "支持 16K–3M 上下文，默认 128K（1024 tokens 步长）",
+				Description: "支持 16K–4M 上下文，默认 3M（NVFP4 未审查版支持至 4M，满血 BF16 支持至 3M，1024 tokens 步长）",
+			},
+			{
+				ID:          "modelVariant",
+				Label:       "模型版本",
+				Type:        "select",
+				Default:     config.DefaultModelVariant,
+				Fixed:       false,
+				Description: "可选择满血 BF16（零量化原版）或优化后的 NVFP4 未审查版（内置未审查与多语补丁、低显存高吞吐与硬件视频加速）",
+				Options: []ParameterOptionDescriptor{
+					{Value: config.VariantBF16, Label: "满血 BF16（零量化）"},
+					{Value: config.VariantNVFP4Uncensored, Label: "NVFP4 未审查版（高速优化）"},
+				},
 			},
 			{
 				ID:      "modelProvider",
@@ -429,11 +441,29 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 		Modes: []ModeDescriptor{
 			{
 				ID:          string(config.ModeFixed),
-				Title:       "双机吞吐优化模式",
+				Title:       "满血 BF16 双机版",
 				MaxNumSeqs:  config.MaxConcurrency,
-				Description: "双台 AGX Thor 128GB 通过 4 路光口建立 TP=2 张量并行，最大 16 路并发，支持 16K–3M 上下文、DFlash2 投机采样与图文多模态输入。",
-				Pros:        []string{"双机 TP=2 分片加载全精度 BF16 权重与 4 路光口 RoCE/TCP 协同", "内置 SM110a 定制内核与 DFlash2 投机解码", "支持文本、思考、工具调用与图像多模态输入"},
+				Description: "双台 AGX Thor 128GB 通过 4 路光口建立 TP=2 张量并行，零量化加载全精度 BF16 权重，最大 16 路并发，支持 16K–3M 上下文、DFlash2 投机采样与图文多模态输入。",
+				Pros:        []string{"双机 TP=2 零量化满血 BF16 全精度权重与 4 路光口 RoCE 协同", "内置 SM110a 定制内核与 DFlash2 投机解码", "支持文本、思考、工具调用与图像多模态输入"},
+				Cons:        []string{"需要 2 台直连 4 路光口的 AGX Thor 128GB 算力舱，权重体积约 114 GB"},
+				Image:       defaultRT.Image,
+			},
+			{
+				ID:          config.VariantNVFP4Uncensored,
+				Title:       "NVFP4 未审查双机版",
+				MaxNumSeqs:  config.MaxConcurrency,
+				Description: "双台 AGX Thor 128GB 通过 4 路光口建立 TP=2 张量并行，采用优化后的 NVFP4 量化底座 + 18.7 MB 未审查与多语补丁（0 运行时开销），大幅降低显存占用、提升吞吐并支持硬件视频解码。",
+				Pros:        []string{"更低内存占用与更高双机解码吞吐，轻松支持 4M 超长上下文与 16 路并发", "内置未审查与多语轻量补丁，大幅降低敏感与长上下文误拒", "支持文本、思考、工具调用、图像与 Thor 硬件视频加速"},
 				Cons:        []string{"需要 2 台直连 4 路光口的 AGX Thor 128GB 算力舱"},
+				Image:       runtimeImages[config.TargetThor+"-"+config.VariantNVFP4Uncensored].Image,
+			},
+			{
+				ID:          config.VariantBF16,
+				Title:       "满血 BF16 双机版",
+				MaxNumSeqs:  config.MaxConcurrency,
+				Description: "双台 AGX Thor 128GB 通过 4 路光口建立 TP=2 张量并行，零量化加载全精度 BF16 权重，最大 16 路并发，支持 16K–3M 上下文、DFlash2 投机采样与图文多模态输入。",
+				Pros:        []string{"双机 TP=2 零量化满血 BF16 全精度权重与 4 路光口 RoCE 协同", "内置 SM110a 定制内核与 DFlash2 投机解码", "支持文本、思考、工具调用与图像多模态输入"},
+				Cons:        []string{"需要 2 台直连 4 路光口的 AGX Thor 128GB 算力舱，权重体积约 114 GB"},
 				Image:       defaultRT.Image,
 			},
 		},
@@ -571,7 +601,9 @@ func (s *Server) handleRequirements(w http.ResponseWriter, r *http.Request) {
 			"error":                err.Error(),
 			"resourceError":        err.Error(),
 			"contextLength":        settings.ContextLength,
+			"concurrency":          settings.Concurrency,
 			"maxConcurrency":       config.MaxConcurrency,
+			"modelVariant":         settings.ModelVariant,
 		})
 		return
 	}
@@ -585,7 +617,9 @@ func (s *Server) handleRequirements(w http.ResponseWriter, r *http.Request) {
 			"error":                msg,
 			"resourceError":        msg,
 			"contextLength":        settings.ContextLength,
+			"concurrency":          settings.Concurrency,
 			"maxConcurrency":       config.MaxConcurrency,
+			"modelVariant":         settings.ModelVariant,
 		})
 		return
 	}
@@ -597,7 +631,9 @@ func (s *Server) handleRequirements(w http.ResponseWriter, r *http.Request) {
 			"error":          err.Error(),
 			"resourceError":  err.Error(),
 			"contextLength":  settings.ContextLength,
+			"concurrency":    settings.Concurrency,
 			"maxConcurrency": config.MaxConcurrency,
+			"modelVariant":   settings.ModelVariant,
 		})
 		return
 	}
@@ -608,37 +644,44 @@ func (s *Server) handleRequirements(w http.ResponseWriter, r *http.Request) {
 			"error":          err.Error(),
 			"resourceError":  err.Error(),
 			"contextLength":  settings.ContextLength,
+			"concurrency":    settings.Concurrency,
 			"maxConcurrency": config.MaxConcurrency,
+			"modelVariant":   settings.ModelVariant,
 		})
 		return
 	}
 
-	assessment := assessMemoryAndProcesses(target, res, proc, settings.ContextLength, s.manifests)
+	assessment := assessMemoryAndProcessesForVariant(target, res, proc, settings.ContextLength, settings.ModelVariant, s.manifests)
 	resp := map[string]any{
-		"online":                  true,
-		"target":                  target,
-		"contextLength":           settings.ContextLength,
-		"maxConcurrency":          config.MaxConcurrency,
-		"memoryTotalBytes":        res.MemoryTotalBytes,
-		"memoryAvailableBytes":    assessment.AvailableBytes,
-		"requiredMemoryBytes":     assessment.Budget.RequiredBytes,
-		"projectedAvailableBytes": assessment.ProjectedAvailableBytes,
-		"requiresStop":            len(assessment.ExistingStopIDs) > 0,
-		"reasons":                 assessment.ExistingStopReasons,
-		"requiresConfirmation":    false,
-		"blocked":                 false,
-		"insufficientMemory":      false,
-		"insufficientDisk":        false,
+		"online":                       true,
+		"target":                       target,
+		"contextLength":                settings.ContextLength,
+		"concurrency":                  settings.Concurrency,
+		"maxConcurrency":               config.MaxConcurrency,
+		"modelVariant":                 settings.ModelVariant,
+		"resources":                    res,
+		"memoryTotalBytes":             res.MemoryTotalBytes,
+		"memoryAvailableBytes":         assessment.AvailableBytes,
+		"availableMemoryBytes":         assessment.AvailableBytes,
+		"requiredMemoryBytes":          assessment.Budget.RequiredBytes,
+		"projectedAvailableBytes":      assessment.ProjectedAvailableBytes,
+		"physicalCapacityInsufficient": assessment.totalCapacityInsufficient(),
+		"requiresStop":                 len(assessment.ExistingStopIDs) > 0,
+		"reasons":                      assessment.ExistingStopReasons,
+		"requiresConfirmation":         false,
+		"blocked":                      false,
+		"insufficientMemory":           false,
+		"insufficientDisk":             false,
 	}
 
-	if rt, ok := s.manifests.Runtimes.Targets[target]; ok {
+	if rt, ok := s.manifests.RuntimeTargetForTargetAndVariant(target, settings.ModelVariant); ok {
 		imageReady := false
 		if rdy, _, imgErr := s.deviceRuntimeImageReady(r.Context(), serial, userID, rt); imgErr == nil {
 			imageReady = rdy
 		}
-		missingModel := s.manifests.ModelBytesForTarget(target)
-		if err := s.manifests.ValidateTargetLocked(target); err == nil {
-			if mStat, arts, tot, mErr := s.fetchDeviceModelsStatus(r.Context(), serial, userID, target, settings.ModelProvider, false); mErr == nil {
+		missingModel := s.manifests.ModelBytesForTargetAndVariant(target, settings.ModelVariant)
+		if err := s.manifests.ValidateTargetAndVariantLocked(target, settings.ModelVariant); err == nil {
+			if mStat, arts, tot, mErr := s.fetchDeviceModelsStatusForVariant(r.Context(), serial, userID, target, settings.ModelProvider, settings.ModelVariant, false); mErr == nil {
 				missingModel = missingBytesFromStatus(mStat, arts, tot)
 			}
 		}
@@ -772,7 +815,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
-			if err := s.manifests.ValidateTargetLocked(target); err != nil {
+			if err := s.manifests.ValidateTargetAndVariantLocked(target, settings.ModelVariant); err != nil {
 				writeJSON(w, http.StatusConflict, map[string]any{
 					"error":                err.Error(),
 					"requiresConfirmation": false,
@@ -789,10 +832,10 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadGateway, err)
 				return
 			}
-			rt := s.manifests.Runtimes.Targets[target]
+			rt, _ := s.manifests.RuntimeTargetForTargetAndVariant(target, settings.ModelVariant)
 			imageReady, _, _ := s.deviceRuntimeImageReady(r.Context(), serial, userID, rt)
-			missingModel := s.manifests.ModelBytesForTarget(target)
-			if mStat, arts, tot, mErr := s.fetchDeviceModelsStatus(r.Context(), serial, userID, target, settings.ModelProvider, false); mErr == nil {
+			missingModel := s.manifests.ModelBytesForTargetAndVariant(target, settings.ModelVariant)
+			if mStat, arts, tot, mErr := s.fetchDeviceModelsStatusForVariant(r.Context(), serial, userID, target, settings.ModelProvider, settings.ModelVariant, false); mErr == nil {
 				missingModel = missingBytesFromStatus(mStat, arts, tot)
 			}
 			reqDisk := ComputeRequiredDiskBytes(imageReady, missingModel, rt, nil)
@@ -800,31 +843,31 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 				diskErrors = append(diskErrors, fmt.Sprintf("%s：可用磁盘 %s 低于峰值需求 %s", host.Name, formatBytesGiB(res.DiskAvailableBytes), formatBytesGiB(reqDisk)))
 			}
 
-			a := assessMemoryAndProcesses(target, res, proc, settings.ContextLength, s.manifests)
+			a := assessMemoryAndProcessesForVariant(target, res, proc, settings.ContextLength, settings.ModelVariant, s.manifests)
 			if !autoStart {
 				if a.totalCapacityInsufficient() {
 					capacityErrors = append(capacityErrors, fmt.Sprintf("%s：%s", host.Name, a.insufficientMemoryMessage()))
 				}
 			} else {
-			if a.memoryUnavailableWithoutModelStops() {
-				capacityErrors = append(capacityErrors, fmt.Sprintf("%s：%s", host.Name, a.insufficientMemoryMessage()))
-			}
-			if len(a.ProtectedStopIDs) > 0 {
-				for _, pid := range a.ProtectedStopIDs {
-					blockingIDs = append(blockingIDs, pid)
-					if !req.StopProtected || !approvedSet[pid] {
-						approvalMismatch = true
+				if a.memoryUnavailableWithoutModelStops() {
+					capacityErrors = append(capacityErrors, fmt.Sprintf("%s：%s", host.Name, a.insufficientMemoryMessage()))
+				}
+				if len(a.ProtectedStopIDs) > 0 {
+					for _, pid := range a.ProtectedStopIDs {
+						blockingIDs = append(blockingIDs, pid)
+						if !req.StopProtected || !approvedSet[pid] {
+							approvalMismatch = true
+						}
+					}
+					for _, rsn := range a.ProtectedStopReasons {
+						blockReasons = append(blockReasons, fmt.Sprintf("%s：%s", host.Name, rsn))
 					}
 				}
-				for _, rsn := range a.ProtectedStopReasons {
-					blockReasons = append(blockReasons, fmt.Sprintf("%s：%s", host.Name, rsn))
+				if len(a.ExistingStopIDs) > 0 && !req.StopExisting {
+					for _, rsn := range a.ExistingStopReasons {
+						stopReasons = append(stopReasons, fmt.Sprintf("%s：%s", host.Name, rsn))
+					}
 				}
-			}
-			if len(a.ExistingStopIDs) > 0 && !req.StopExisting {
-				for _, rsn := range a.ExistingStopReasons {
-					stopReasons = append(stopReasons, fmt.Sprintf("%s：%s", host.Name, rsn))
-				}
-			}
 			}
 			checked = append(checked, checkedDevice{host: host, target: target, assessment: a})
 		}
@@ -890,7 +933,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 
 		primary := checked[0]
 		secondary := checked[1]
-		rt := s.manifests.Runtimes.Targets[primary.target]
+		rt, _ := s.manifests.RuntimeTargetForTargetAndVariant(primary.target, settings.ModelVariant)
 		rec := s.reusablePairRecordLocked(userID, serials)
 		if rec == nil {
 			id, idErr := newRandomID()
@@ -921,12 +964,13 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 			DeviceName:           primary.host.Name + " + " + secondary.host.Name,
 			DeviceModel:          "T5000 x 2",
 			RuntimeProfile:       primary.target,
-			Mode:                 string(config.ModeFixed),
+			Mode:                 deploymentModeForVariant(settings.ModelVariant),
 			MaxNumSeqs:           settings.Concurrency,
 			Concurrency:          settings.Concurrency,
 			ContextLength:        settings.ContextLength,
 			ModelProvider:        settings.ModelProvider,
-			Parameters:           map[string]any{"contextLength": settings.ContextLength, "concurrency": settings.Concurrency, "modelProvider": settings.ModelProvider},
+			ModelVariant:         settings.ModelVariant,
+			Parameters:           map[string]any{"contextLength": settings.ContextLength, "concurrency": settings.Concurrency, "modelProvider": settings.ModelProvider, "modelVariant": settings.ModelVariant},
 			EstimatedMemoryBytes: estMem,
 			RemainingMemoryBytes: remMem,
 			MaxConcurrency:       config.MaxConcurrency,
@@ -1192,6 +1236,7 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request, i
 		ContextLength: &cp.ContextLength,
 		Concurrency:   intPtrIfPositive(cp.Concurrency),
 		ModelProvider: cp.ModelProvider,
+		ModelVariant:  cp.ModelVariant,
 		Parameters:    cp.Parameters,
 	})
 	if err != nil {
@@ -1214,7 +1259,7 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request, i
 			writeError(w, http.StatusConflict, fmt.Errorf("算力舱 %s 当前离线", host.Name))
 			return
 		}
-		if err := s.manifests.ValidateTargetLocked(devTarget); err != nil {
+		if err := s.manifests.ValidateTargetAndVariantLocked(devTarget, settings.ModelVariant); err != nil {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
@@ -1229,12 +1274,16 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	now := time.Now().UTC()
+	rt, _ := s.manifests.RuntimeTargetForTargetAndVariant(target, settings.ModelVariant)
 	rec.RuntimeProfile = target
+	rec.Mode = deploymentModeForVariant(settings.ModelVariant)
 	rec.ContextLength = settings.ContextLength
 	rec.Concurrency = settings.Concurrency
 	rec.MaxNumSeqs = settings.Concurrency
 	rec.ModelProvider = settings.ModelProvider
-	rec.Parameters = map[string]any{"contextLength": settings.ContextLength, "concurrency": settings.Concurrency, "modelProvider": settings.ModelProvider}
+	rec.ModelVariant = settings.ModelVariant
+	rec.Image = rt.Image
+	rec.Parameters = map[string]any{"contextLength": settings.ContextLength, "concurrency": settings.Concurrency, "modelProvider": settings.ModelProvider, "modelVariant": settings.ModelVariant}
 	rec.Status = "queued"
 	rec.Stage = "queued"
 	rec.Message = "重试部署（保留已下载与断点文件）"
@@ -1347,6 +1396,7 @@ func (s *Server) handleStartDeployment(w http.ResponseWriter, r *http.Request, i
 		ContextLength: &cp.ContextLength,
 		Concurrency:   intPtrIfPositive(cp.Concurrency),
 		ModelProvider: cp.ModelProvider,
+		ModelVariant:  cp.ModelVariant,
 		Parameters:    cp.Parameters,
 	})
 	if err != nil {
@@ -1390,7 +1440,7 @@ func (s *Server) handleStartDeployment(w http.ResponseWriter, r *http.Request, i
 			return
 		}
 
-		assessment := assessMemoryAndProcesses(devTarget, res, proc, settings.ContextLength, s.manifests)
+		assessment := assessMemoryAndProcessesForVariant(devTarget, res, proc, settings.ContextLength, settings.ModelVariant, s.manifests)
 		if assessment.totalCapacityInsufficient() || assessment.memoryUnavailableWithoutModelStops() {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"insufficientMemory":   true,
@@ -1535,6 +1585,7 @@ func (s *Server) runDeploymentWorker(id string) {
 		ContextLength: &recordVal.ContextLength,
 		Concurrency:   intPtrIfPositive(recordVal.Concurrency),
 		ModelProvider: recordVal.ModelProvider,
+		ModelVariant:  recordVal.ModelVariant,
 		Parameters:    recordVal.Parameters,
 	})
 	if err != nil {
@@ -1560,7 +1611,7 @@ func (s *Server) runDeploymentWorker(id string) {
 			s.failDeployment(id, fmt.Sprintf("算力舱 %s 离线或未上报有效私网 IP", host.Name))
 			return
 		}
-		if err := s.manifests.ValidateTargetLocked(devTarget); err != nil {
+		if err := s.manifests.ValidateTargetAndVariantLocked(devTarget, settings.ModelVariant); err != nil {
 			s.failDeployment(id, err.Error())
 			return
 		}
@@ -1599,8 +1650,8 @@ func (s *Server) runDeploymentWorker(id string) {
 		return
 	}
 
-	rt := s.manifests.Runtimes.Targets[target]
-	groups := s.manifests.GroupsForTarget(target)
+	rt, _ := s.manifests.RuntimeTargetForTargetAndVariant(target, settings.ModelVariant)
+	groups := s.manifests.GroupsForTargetAndVariant(target, settings.ModelVariant)
 
 	if err := s.registerServiceOwnershipForService(ctx, devices[1].SerialNumber, config.WorkerServiceName, recordVal.UserID); err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
@@ -1982,8 +2033,23 @@ func (s *Server) flushLocked() error {
 	return os.Rename(tmp, s.dataPath)
 }
 
+func deploymentModeForVariant(variant string) string {
+	if strings.EqualFold(strings.TrimSpace(variant), config.VariantNVFP4Uncensored) {
+		return config.VariantNVFP4Uncensored
+	}
+	return string(config.ModeFixed)
+}
+
 func cloneRecord(r *DeploymentRecord) DeploymentRecord {
 	cp := *r
+	if strings.TrimSpace(cp.ModelVariant) == "" {
+		cp.ModelVariant = config.DefaultModelVariant
+	}
+	if cp.Mode == "" || cp.Mode == string(config.ModeCustom) {
+		cp.Mode = deploymentModeForVariant(cp.ModelVariant)
+	} else if cp.ModelVariant == config.VariantNVFP4Uncensored && cp.Mode == string(config.ModeFixed) {
+		cp.Mode = config.VariantNVFP4Uncensored
+	}
 	cp.SerialNumbers = append([]string(nil), r.SerialNumbers...)
 	if r.OpticalNetwork != nil {
 		netCopy := *r.OpticalNetwork
@@ -1997,9 +2063,12 @@ func cloneRecord(r *DeploymentRecord) DeploymentRecord {
 	cp.Files = append([]ArtifactFileProgress(nil), r.Files...)
 	cp.ProtectedProcessIDs = append([]string(nil), r.ProtectedProcessIDs...)
 	if r.Parameters != nil {
-		cp.Parameters = make(map[string]any, len(r.Parameters))
+		cp.Parameters = make(map[string]any, len(r.Parameters)+1)
 		for k, v := range r.Parameters {
 			cp.Parameters[k] = v
+		}
+		if _, ok := cp.Parameters["modelVariant"]; !ok {
+			cp.Parameters["modelVariant"] = cp.ModelVariant
 		}
 	}
 	return cp

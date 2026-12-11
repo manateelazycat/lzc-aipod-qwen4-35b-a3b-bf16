@@ -351,4 +351,135 @@ func TestEmbeddedManifestsLockedAndMemoryBudgets(t *testing.T) {
 				tc.name, b.GPUMemoryUtilization, tc.wantUtilMin, tc.wantUtilMax)
 		}
 	}
+
+	// Verify NVFP4 uncensored TP=2 variant locking, group isolation, and lower memory footprint
+	if err := m.ValidateTargetAndVariantLocked(config.TargetThor, config.VariantNVFP4Uncensored); err != nil {
+		t.Fatalf("nvfp4-uncensored ValidateTargetAndVariantLocked failed: %v", err)
+	}
+	bf16Groups := m.GroupsForTargetAndVariant(config.TargetThor, config.VariantBF16)
+	nvfp4Groups := m.GroupsForTargetAndVariant(config.TargetThor, config.VariantNVFP4Uncensored)
+	if len(bf16Groups) != 2 {
+		t.Fatalf("expected 2 bf16 groups (model+draft), got %d", len(bf16Groups))
+	}
+	if len(nvfp4Groups) != 3 {
+		t.Fatalf("expected 3 nvfp4-uncensored groups (model-nvfp4+draft+adapter), got %d", len(nvfp4Groups))
+	}
+	bf16Budget3M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, 3145728, config.VariantBF16, m)
+	nvfp4Budget3M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, 3145728, config.VariantNVFP4Uncensored, m)
+	if nvfp4Budget3M.TotalCapacityTooSmall {
+		t.Fatalf("nvfp4-uncensored 3M unexpectedly marked too small: %s", nvfp4Budget3M.CapacityError)
+	}
+	if nvfp4Budget3M.RequiredBytes >= bf16Budget3M.RequiredBytes {
+		t.Fatalf("expected nvfp4-uncensored 3M required (%d) < bf16 3M required (%d)", nvfp4Budget3M.RequiredBytes, bf16Budget3M.RequiredBytes)
+	}
+	nvfp4Budget128K := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, 131072, config.VariantNVFP4Uncensored, m)
+	if nvfp4Budget128K.GPUMemoryUtilization < 0.399 || nvfp4Budget128K.GPUMemoryUtilization > 0.50 {
+		t.Fatalf("unexpected nvfp4-uncensored 128K gpuUtil=%.4f", nvfp4Budget128K.GPUMemoryUtilization)
+	}
+	// Verify hardware-calibrated NVFP4 floors and 3M KV pool coverage (>= 0.54 for >= 3.15M tokens)
+	if nvfp4Budget3M.WeightsBytes < 24<<30 {
+		t.Fatalf("expected calibrated nvfp4 WeightsBytes >= 24 GiB, got %d", nvfp4Budget3M.WeightsBytes)
+	}
+	if nvfp4Budget3M.DraftBytes < 2200<<20 {
+		t.Fatalf("expected calibrated nvfp4 DraftBytes >= 2200 MiB, got %d", nvfp4Budget3M.DraftBytes)
+	}
+	if nvfp4Budget3M.GPUMemoryUtilization < 0.54 || nvfp4Budget3M.GPUMemoryUtilization > 0.60 {
+		t.Fatalf("expected calibrated nvfp4 3M gpuUtil in [0.54, 0.60] for 3.37M KV pool, got %.4f", nvfp4Budget3M.GPUMemoryUtilization)
+	}
+	if nvfp4Budget3M.RequiredBytes < 70<<30 || nvfp4Budget3M.RequiredBytes > 80<<30 {
+		t.Fatalf("expected calibrated nvfp4 3M required in [70, 80] GiB, got %s", formatBytesGiB(nvfp4Budget3M.RequiredBytes))
+	}
+	for _, tc := range []struct {
+		name        string
+		ctx         int
+		wantUtilMin float64
+		wantUtilMax float64
+	}{
+		{"nvfp4-16k", config.MinContextLength, 0.399, 0.45},
+		{"nvfp4-1m", 1048576, 0.399, 0.48},
+		{"nvfp4-3m", 3145728, 0.54, 0.60},
+		{"nvfp4-4m", config.MaxContextLength, 0.62, 0.68},
+	} {
+		b := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, tc.ctx, config.VariantNVFP4Uncensored, m)
+		if b.TotalCapacityTooSmall {
+			t.Fatalf("%s unexpectedly marked too small: %s", tc.name, b.CapacityError)
+		}
+		if b.GPUMemoryUtilization < tc.wantUtilMin || b.GPUMemoryUtilization > tc.wantUtilMax {
+			t.Fatalf("%s gpuUtil=%.4f outside [%.3f, %.3f]", tc.name, b.GPUMemoryUtilization, tc.wantUtilMin, tc.wantUtilMax)
+		}
+	}
+	nvfp4Budget4M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, config.MaxContextLength, config.VariantNVFP4Uncensored, m)
+	if nvfp4Budget4M.RequiredBytes < 82<<30 || nvfp4Budget4M.RequiredBytes > 90<<30 {
+		t.Fatalf("expected calibrated nvfp4 4M required in [82, 90] GiB, got %s", formatBytesGiB(nvfp4Budget4M.RequiredBytes))
+	}
+	if bf16Budget4M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, config.MaxContextLength, config.VariantBF16, m); !bf16Budget4M.TotalCapacityTooSmall {
+		t.Fatalf("expected bf16 4M on 122 GiB Thor rejected via TotalCapacityTooSmall")
+	}
+	if smallNVFP4 := ComputeMemoryBudgetForVariant(config.TargetThor, 64<<30, 131072, config.VariantNVFP4Uncensored, m); !smallNVFP4.TotalCapacityTooSmall {
+		t.Fatalf("expected 64 GiB device rejected for nvfp4-uncensored TP=2")
+	}
+
+	// Verify cache directory isolation between BF16 and NVFP4-Uncensored
+	bf16RT, _ := m.RuntimeTargetForTargetAndVariant(config.TargetThor, config.VariantBF16)
+	nvfp4RT, _ := m.RuntimeTargetForTargetAndVariant(config.TargetThor, config.VariantNVFP4Uncensored)
+	bf16Cache := BuildCacheDirectoryName(config.TargetThor, bf16RT, nil, deploymentSettings{ContextLength: config.DefaultContextLength, Concurrency: 16, ModelVariant: config.VariantBF16})
+	nvfp4Cache := BuildCacheDirectoryName(config.TargetThor, nvfp4RT, nil, deploymentSettings{ContextLength: config.DefaultContextLength, Concurrency: 16, ModelVariant: config.VariantNVFP4Uncensored})
+	if bf16Cache == nvfp4Cache || !strings.Contains(nvfp4Cache, config.VariantNVFP4Uncensored) {
+		t.Fatalf("expected isolated cache dirs for bf16 (%q) vs nvfp4 (%q)", bf16Cache, nvfp4Cache)
+	}
+
+	// Verify NVFP4 rank 1 worker & TCP fallback compose generation
+	nvfp4Settings := deploymentSettings{ContextLength: config.DefaultContextLength, Concurrency: 16, ModelProvider: "modelscope", ModelVariant: config.VariantNVFP4Uncensored}
+	tcpOnlyNet := opticalNetwork{Interfaces: [2]string{"mgbe0_0", "mgbe0_0"}, Master: "10.240.1.1", Rails: 4, TMRReady: false}
+	workerTCP, err := BuildTP2InferenceCompose(1, tcpOnlyNet, config.TargetThor, nvfp4RT, nvfp4Groups, "/ssd/models/qwen4-tp2", nvfp4Cache, nvfp4Settings, nvfp4Budget3M)
+	if err != nil {
+		t.Fatalf("BuildTP2InferenceCompose(nvfp4 rank1 TCP fallback) failed: %v", err)
+	}
+	ws := string(workerTCP)
+	if strings.Contains(ws, "healthcheck:") || strings.Contains(ws, "NCCL_NET_PLUGIN") || strings.Contains(ws, "/dev/mgbe_zc") || !strings.Contains(ws, `QWEN4_TMR_ROCE_AR: "0"`) || !strings.Contains(ws, config.WorkerServiceName+":") {
+		t.Fatalf("unexpected nvfp4 rank1 TCP fallback compose:\n%s", ws)
+	}
+
+	// Verify ValidateTargetAndVariantLocked rejects invalid variant and missing variant runtime
+	if err := m.ValidateTargetAndVariantLocked(config.TargetThor, "invalid-variant"); err == nil {
+		t.Fatalf("expected ValidateTargetAndVariantLocked to reject unknown variant")
+	}
+	stripped := *m
+	stripped.Runtimes.Targets = map[string]RuntimeTargetManifest{config.TargetThor: bf16RT}
+	if _, ok := stripped.RuntimeTargetForTargetAndVariant(config.TargetThor, config.VariantNVFP4Uncensored); ok {
+		t.Fatalf("expected RuntimeTargetForTargetAndVariant to return ok=false when variant runtime is missing")
+	}
+	if err := stripped.ValidateTargetAndVariantLocked(config.TargetThor, config.VariantNVFP4Uncensored); err == nil {
+		t.Fatalf("expected ValidateTargetAndVariantLocked to reject missing nvfp4 runtime target")
+	}
+
+	// Verify descriptor exposes modelVariant parameter and both runtime images
+	srv := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, []any{})
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/descriptor", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("descriptor returned %d", rec.Code)
+	}
+	var desc Descriptor
+	if err := json.Unmarshal(rec.Body.Bytes(), &desc); err != nil {
+		t.Fatalf("unmarshal descriptor: %v", err)
+	}
+	foundVariantParam := false
+	for _, p := range desc.Parameters {
+		if p.ID == "modelVariant" {
+			foundVariantParam = true
+			if len(p.Options) != 2 || p.Options[0].Value != config.VariantBF16 || p.Options[1].Value != config.VariantNVFP4Uncensored {
+				t.Fatalf("unexpected modelVariant options: %+v", p.Options)
+			}
+		}
+	}
+	if !foundVariantParam {
+		t.Fatalf("descriptor missing modelVariant parameter")
+	}
+	if _, ok := desc.RuntimeImages[config.TargetThor+"-"+config.VariantNVFP4Uncensored]; !ok {
+		t.Fatalf("descriptor missing thor-nvfp4-uncensored runtimeImage")
+	}
 }

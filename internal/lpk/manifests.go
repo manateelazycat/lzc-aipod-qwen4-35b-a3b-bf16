@@ -31,6 +31,7 @@ type ModelSourcePin struct {
 type ModelGroupEntry struct {
 	ID             string                    `json:"id"`
 	Targets        []string                  `json:"targets"`
+	Variants       []string                  `json:"variants,omitempty"`
 	Role           string                    `json:"role"`
 	Destination    string                    `json:"destination"`
 	MountTarget    string                    `json:"mountTarget"`
@@ -55,21 +56,21 @@ type RuntimeCompatibility struct {
 }
 
 type RuntimeLaunchProfile struct {
-	Engine               string   `json:"engine"`
-	Quantization         string   `json:"quantization,omitempty"`
-	KVCacheDtype         string   `json:"kvCacheDtype,omitempty"`
-	MambaSSMCacheDtype   string   `json:"mambaSsmCacheDtype,omitempty"`
-	MaxNumSeqs           int      `json:"maxNumSeqs"`
-	MaxNumBatchedTokens  int      `json:"maxNumBatchedTokens"`
-	EnforceEager         bool     `json:"enforceEager"`
-	SpeculativeMethod    string   `json:"speculativeMethod,omitempty"`
-	NumSpeculativeTokens int      `json:"numSpeculativeTokens,omitempty"`
-	EnablePrefixCaching  bool     `json:"enablePrefixCaching"`
-	ReasoningParser      string   `json:"reasoningParser,omitempty"`
-	ToolCallParser       string   `json:"toolCallParser,omitempty"`
-	LimitMMPerPrompt     string   `json:"limitMmPerPrompt,omitempty"`
-	ModelFile            string   `json:"modelFile,omitempty"`
-	MMProjFile           string   `json:"mmprojFile,omitempty"`
+	Engine               string            `json:"engine"`
+	Quantization         string            `json:"quantization,omitempty"`
+	KVCacheDtype         string            `json:"kvCacheDtype,omitempty"`
+	MambaSSMCacheDtype   string            `json:"mambaSsmCacheDtype,omitempty"`
+	MaxNumSeqs           int               `json:"maxNumSeqs"`
+	MaxNumBatchedTokens  int               `json:"maxNumBatchedTokens"`
+	EnforceEager         bool              `json:"enforceEager"`
+	SpeculativeMethod    string            `json:"speculativeMethod,omitempty"`
+	NumSpeculativeTokens int               `json:"numSpeculativeTokens,omitempty"`
+	EnablePrefixCaching  bool              `json:"enablePrefixCaching"`
+	ReasoningParser      string            `json:"reasoningParser,omitempty"`
+	ToolCallParser       string            `json:"toolCallParser,omitempty"`
+	LimitMMPerPrompt     string            `json:"limitMmPerPrompt,omitempty"`
+	ModelFile            string            `json:"modelFile,omitempty"`
+	MMProjFile           string            `json:"mmprojFile,omitempty"`
 	GPUMemoryUtilHigh    float64           `json:"gpuMemoryUtilHigh"`
 	GPUMemoryUtil64GB    float64           `json:"gpuMemoryUtil64GB"`
 	MountHostPtxas       bool              `json:"mountHostPtxas"`
@@ -181,12 +182,43 @@ func LoadManifests() (*LoadedManifests, error) {
 	return LoadManifestsFromBytes(modelsBytes, runtimesBytes, cachesBytes)
 }
 
-func (m *LoadedManifests) ModelBytesForTarget(target string) int64 {
-	var total int64
-	for _, group := range m.Models.Models {
-		if !slices.Contains(group.Targets, target) {
-			continue
+func groupMatchesVariant(g ModelGroupEntry, variant string) bool {
+	if len(g.Variants) == 0 {
+		return true
+	}
+	v := strings.TrimSpace(variant)
+	if v == "" {
+		v = config.DefaultModelVariant
+	}
+	for _, allowed := range g.Variants {
+		if strings.EqualFold(strings.TrimSpace(allowed), v) {
+			return true
 		}
+	}
+	return false
+}
+
+func (m *LoadedManifests) RuntimeKeyForTargetAndVariant(target, variant string) string {
+	v := strings.ToLower(strings.TrimSpace(variant))
+	if v == "" || v == config.VariantBF16 {
+		return target
+	}
+	return target + "-" + v
+}
+
+func (m *LoadedManifests) RuntimeTargetForTargetAndVariant(target, variant string) (RuntimeTargetManifest, bool) {
+	key := m.RuntimeKeyForTargetAndVariant(target, variant)
+	rt, ok := m.Runtimes.Targets[key]
+	return rt, ok
+}
+
+func (m *LoadedManifests) ModelBytesForTarget(target string) int64 {
+	return m.ModelBytesForTargetAndVariant(target, config.DefaultModelVariant)
+}
+
+func (m *LoadedManifests) ModelBytesForTargetAndVariant(target, variant string) int64 {
+	var total int64
+	for _, group := range m.GroupsForTargetAndVariant(target, variant) {
 		if len(group.Files) > 0 {
 			for _, f := range group.Files {
 				total += f.Size
@@ -199,9 +231,13 @@ func (m *LoadedManifests) ModelBytesForTarget(target string) int64 {
 }
 
 func (m *LoadedManifests) GroupsForTarget(target string) []ModelGroupEntry {
+	return m.GroupsForTargetAndVariant(target, config.DefaultModelVariant)
+}
+
+func (m *LoadedManifests) GroupsForTargetAndVariant(target, variant string) []ModelGroupEntry {
 	var out []ModelGroupEntry
 	for _, g := range m.Models.Models {
-		if slices.Contains(g.Targets, target) {
+		if slices.Contains(g.Targets, target) && groupMatchesVariant(g, variant) {
 			out = append(out, g)
 		}
 	}
@@ -209,26 +245,44 @@ func (m *LoadedManifests) GroupsForTarget(target string) []ModelGroupEntry {
 }
 
 func (m *LoadedManifests) ValidateTargetLocked(target string) error {
-	rt, ok := m.Runtimes.Targets[target]
+	if err := m.ValidateTargetAndVariantLocked(target, config.DefaultModelVariant); err != nil {
+		return err
+	}
+	nvfp4Key := target + "-" + config.VariantNVFP4Uncensored
+	if _, ok := m.Runtimes.Targets[nvfp4Key]; ok {
+		if err := m.ValidateTargetAndVariantLocked(target, config.VariantNVFP4Uncensored); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *LoadedManifests) ValidateTargetAndVariantLocked(target, variant string) error {
+	v, err := normalizeModelVariant(variant)
+	if err != nil {
+		return err
+	}
+	rtKey := m.RuntimeKeyForTargetAndVariant(target, v)
+	rt, ok := m.Runtimes.Targets[rtKey]
 	if !ok {
-		return fmt.Errorf("未定义目标运行配置 %q", target)
+		return fmt.Errorf("未定义目标运行配置 %q", rtKey)
 	}
 	if !validSHA256Hex(rt.SHA256) || rt.Size <= 0 || !validPrefixedImageID(rt.ImageID) {
-		return fmt.Errorf("目标 %s 运行镜像归档尚未完成双源发布与摘要锁定（status=%s）", target, m.Runtimes.Status)
+		return fmt.Errorf("目标 %s 运行镜像归档尚未完成双源发布与摘要锁定（status=%s）", rtKey, m.Runtimes.Status)
 	}
 	for _, provider := range []string{"huggingface", "modelscope"} {
 		src, exists := rt.Sources[provider]
 		if !exists || strings.TrimSpace(src.Repository) == "" || !validCommitRevision(src.Revision) || strings.TrimSpace(src.Path) == "" {
-			return fmt.Errorf("目标 %s 缺少 %s 固定提交运行镜像源", target, provider)
+			return fmt.Errorf("目标 %s 缺少 %s 固定提交运行镜像源", rtKey, provider)
 		}
 		u := BuildRuntimeArchiveURL(provider, src)
 		if err := ValidateAllowedSourceURL(u, provider); err != nil {
 			return err
 		}
 	}
-	groups := m.GroupsForTarget(target)
+	groups := m.GroupsForTargetAndVariant(target, v)
 	if len(groups) == 0 {
-		return fmt.Errorf("目标 %s 未定义任何模型权重清单", target)
+		return fmt.Errorf("目标 %s (%s) 未定义任何模型权重清单", target, v)
 	}
 	for _, g := range groups {
 		if g.Role == "" || filepath.Base(g.Role) != g.Role {
@@ -267,16 +321,24 @@ func (m *LoadedManifests) ValidateTargetLocked(target string) error {
 }
 
 func (m *LoadedManifests) ModelArtifactsForTarget(target, provider string) (map[string][]ArtifactFile, int64, error) {
+	return m.ModelArtifactsForTargetAndVariant(target, provider, config.DefaultModelVariant)
+}
+
+func (m *LoadedManifests) ModelArtifactsForTargetAndVariant(target, provider, variant string) (map[string][]ArtifactFile, int64, error) {
 	provider, err := normalizeModelProvider(provider)
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := m.ValidateTargetLocked(target); err != nil {
+	variant, err = normalizeModelVariant(variant)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := m.ValidateTargetAndVariantLocked(target, variant); err != nil {
 		return nil, 0, err
 	}
 	artifacts := make(map[string][]ArtifactFile)
 	var total int64
-	for _, g := range m.GroupsForTarget(target) {
+	for _, g := range m.GroupsForTargetAndVariant(target, variant) {
 		pin := g.Sources[provider]
 		files := pin.Files
 		if len(files) == 0 {
@@ -301,14 +363,22 @@ func (m *LoadedManifests) ModelArtifactsForTarget(target, provider string) (map[
 }
 
 func (m *LoadedManifests) RuntimeImageArtifactForTarget(target, provider string) (RuntimeTargetManifest, ArtifactFile, error) {
+	return m.RuntimeImageArtifactForTargetAndVariant(target, provider, config.DefaultModelVariant)
+}
+
+func (m *LoadedManifests) RuntimeImageArtifactForTargetAndVariant(target, provider, variant string) (RuntimeTargetManifest, ArtifactFile, error) {
 	provider, err := normalizeModelProvider(provider)
 	if err != nil {
 		return RuntimeTargetManifest{}, ArtifactFile{}, err
 	}
-	if err := m.ValidateTargetLocked(target); err != nil {
+	variant, err = normalizeModelVariant(variant)
+	if err != nil {
 		return RuntimeTargetManifest{}, ArtifactFile{}, err
 	}
-	rt := m.Runtimes.Targets[target]
+	if err := m.ValidateTargetAndVariantLocked(target, variant); err != nil {
+		return RuntimeTargetManifest{}, ArtifactFile{}, err
+	}
+	rt, _ := m.RuntimeTargetForTargetAndVariant(target, variant)
 	src := rt.Sources[provider]
 	archiveURL := BuildRuntimeArchiveURL(provider, src)
 	if err := ValidateAllowedSourceURL(archiveURL, provider); err != nil {

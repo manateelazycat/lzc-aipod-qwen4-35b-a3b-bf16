@@ -391,10 +391,19 @@ type DeployServiceRequest struct {
 	ForceRecreate  bool              `json:"forceRecreate"`
 	DirOverWrite   bool              `json:"dirOverWrite"`
 	ExtraEnv       map[string]string `json:"extraEnv,omitempty"`
+	Async          bool              `json:"async,omitempty"`
+	DeployID       string            `json:"deployId,omitempty"`
+}
+
+type DeployServiceResponse struct {
+	Accepted bool   `json:"accepted"`
+	Async    bool   `json:"async,omitempty"`
+	DeployID string `json:"deployId,omitempty"`
 }
 
 type HostServiceDeployStatus struct {
 	ServiceID         string `json:"serviceId"`
+	DeployID          string `json:"deployId,omitempty"`
 	Stage             string `json:"stage"`
 	Status            string `json:"status,omitempty"`
 	Progress          int    `json:"progress"`
@@ -404,6 +413,9 @@ type HostServiceDeployStatus struct {
 	Message           string `json:"message,omitempty"`
 	State             string `json:"state,omitempty"`
 	Health            string `json:"health,omitempty"`
+	ExitCode          int    `json:"exitCode,omitempty"`
+	OOMKilled         bool   `json:"oomKilled,omitempty"`
+	RestartCount      int    `json:"restartCount,omitempty"`
 	CurrentImage      string `json:"currentImage,omitempty"`
 	CurrentLayer      string `json:"currentLayer,omitempty"`
 	Current           int64  `json:"current,omitempty"`
@@ -474,6 +486,7 @@ type DeploymentRecord struct {
 	Concurrency          int                    `json:"concurrency"`
 	ContextLength        int                    `json:"contextLength"`
 	ModelProvider        string                 `json:"modelProvider"`
+	ModelVariant         string                 `json:"modelVariant,omitempty"`
 	Parameters           map[string]any         `json:"parameters,omitempty"`
 	EstimatedMemoryBytes int64                  `json:"estimatedMemoryBytes,omitempty"`
 	RemainingMemoryBytes int64                  `json:"remainingMemoryBytes,omitempty"`

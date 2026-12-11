@@ -1,3 +1,8 @@
+0.1.7
+1. Add the optimized NVFP4 Uncensored dual-Thor TP=2 variant selectable alongside full-precision BF16 in deployment parameters.
+2. Support up to 4M context and 16-way concurrency on NVFP4 Uncensored TP=2 with lower memory usage, faster prefill/concurrent throughput, and hardware video acceleration.
+3. Improve dual-node startup reliability with automatic recovery across transient host service restarts.
+
 0.1.6
 1. Tighten `tmr_bf16_allreduce` GPU fault-flag memory ordering and bounds checks alongside `tmr_ar.py` rail affinity to eliminate TMR fault hangs.
 2. Harden TP=2 Compose network teardown and restart bounds for clean peer convergence.

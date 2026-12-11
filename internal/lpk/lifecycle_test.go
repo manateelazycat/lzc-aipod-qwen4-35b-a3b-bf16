@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1004,5 +1005,596 @@ func TestLoadStatePrunesLegacySingleDeviceRecordsAndAllowsDualPodRetry(t *testin
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestNVFP4UncensoredDualThorLifecycle(t *testing.T) {
+	var mu sync.Mutex
+	var checkedRoles []string
+	var checkedImage string
+	deployedCompose := map[string]string{}
+	owned := map[string]bool{}
+
+	mockHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		uid := strings.TrimSpace(r.Header.Get("X-HC-User-ID"))
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/capabilities":
+			writeJSON(w, http.StatusOK, HostCapabilities{
+				ProtocolVersion:    "1.0",
+				ArtifactDownloader: "aria2",
+				Capabilities: map[string]bool{
+					"artifactDownload":     true,
+					"selectiveProcessStop": true,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices":
+			writeJSON(w, http.StatusOK, []HostDevice{
+				{SerialNumber: "sn-thor-3", Name: "Thor 3", Model: "NVIDIA Jetson AGX Thor", L4TVersion: "39.2.0", IP: "192.168.1.145", Online: true},
+				{SerialNumber: "sn-thor-4", Name: "Thor 4", Model: "NVIDIA Jetson AGX Thor", L4TVersion: "39.2.0", IP: "192.168.1.198", Online: true},
+			})
+		case len(parts) == 5 && parts[2] == "devices" && parts[4] == "resources":
+			writeJSON(w, http.StatusOK, HostDeviceResources{
+				MemoryTotalBytes:     122 << 30,
+				MemoryAvailableBytes: 118 << 30,
+				VRAMTotalBytes:       122 << 30,
+				VRAMAvailableBytes:   118 << 30,
+				DiskAvailableBytes:   400 << 30,
+				DiskAvailableKnown:   true,
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "status":
+			writeJSON(w, http.StatusOK, HostProcessStatus{Services: map[string]HostServiceStatus{}})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "artifacts" && parts[5] == "status":
+			var req ArtifactStatusRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			checkedRoles = checkedRoles[:0]
+			for role := range req.Artifacts {
+				checkedRoles = append(checkedRoles, role)
+			}
+			writeJSON(w, http.StatusOK, ArtifactStatus{
+				Root:  "/var/lib/lzc-ai-agent/data/qwen4-35b-a3b-bf16/models",
+				Ready: true,
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "images" && parts[5] == "status":
+			var req ImageStatusRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			checkedImage = req.Image
+			writeJSON(w, http.StatusOK, ImageStatusResponse{Image: req.Image, ImageID: req.ImageID, Ready: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/optical/prepare":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"serialNumbers": []string{"sn-thor-3", "sn-thor-4"},
+				"txId":          "tx-nvfp4",
+				"transport":     "tmr",
+				"plans":         mockFourRailPlans(),
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "ownership":
+			sn := parts[3]
+			var req ServiceOwnershipRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			owned[sn+"|"+uid+"|"+req.PackageID+"|"+req.ServiceID] = true
+			writeJSON(w, http.StatusOK, ServiceOwnershipResponse{Registered: true})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "deploy":
+			sn := parts[3]
+			var req DeployServiceRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !owned[sn+"|"+uid+"|"+req.OwnerPackageID+"|"+req.ServiceID] {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "ownership missing"})
+				return
+			}
+			deployedCompose[sn] = req.Compose
+			writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "progress":
+			writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: config.DefaultServiceName, Stage: "health_check", Progress: 98})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "health":
+			writeJSON(w, http.StatusOK, HealthResponse{
+				Healthy:    true,
+				StatusCode: 200,
+				Body:       fmt.Sprintf(`{"data":[{"id":%q}]}`, config.PublicModelID),
+			})
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer mockHost.Close()
+
+	srv, err := NewServer(mockHost.URL, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["sn-thor-3","sn-thor-4"],"parameters":{"contextLength":3145728,"concurrency":16,"modelProvider":"modelscope","modelVariant":"nvfp4-uncensored"}}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 accepted, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var dep DeploymentRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &dep); err != nil {
+		t.Fatalf("decode dep: %v", err)
+	}
+	if dep.ModelVariant != config.VariantNVFP4Uncensored || dep.Mode != config.VariantNVFP4Uncensored {
+		t.Fatalf("expected variant/mode=%q, got variant=%q mode=%q", config.VariantNVFP4Uncensored, dep.ModelVariant, dep.Mode)
+	}
+	if dep.Image != "local/qwen4-35b-a3b-thor:0.3.3" {
+		t.Fatalf("expected image local/qwen4-35b-a3b-thor:0.3.3, got %q", dep.Image)
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		resp := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+dep.ID, "u1", "")
+		_ = json.Unmarshal(resp.Body.Bytes(), &dep)
+		if dep.Status == "succeeded" || dep.Status == "failed" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if dep.Status != "succeeded" {
+		t.Fatalf("nvfp4-uncensored dual-Thor deploy failed: status=%s stage=%s msg=%s err=%s", dep.Status, dep.Stage, dep.Message, dep.Error)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if checkedImage != "local/qwen4-35b-a3b-thor:0.3.3" {
+		t.Fatalf("expected checked image local/qwen4-35b-a3b-thor:0.3.3, got %q", checkedImage)
+	}
+	roleSet := map[string]bool{}
+	for _, r := range checkedRoles {
+		roleSet[r] = true
+	}
+	if !roleSet["model-nvfp4"] || !roleSet["draft"] || !roleSet["adapter"] || roleSet["model"] {
+		t.Fatalf("expected roles {model-nvfp4, draft, adapter} without bf16 model, got %+v", checkedRoles)
+	}
+	for _, sn := range []string{"sn-thor-3", "sn-thor-4"} {
+		c := deployedCompose[sn]
+		for _, want := range []string{
+			`image: local/qwen4-35b-a3b-thor:0.3.3`,
+			`"--model-path","/models/nvfp4"`,
+			`QWEN4_THOR_ATTN_EDIT_BASIS_PATH: "/models/adapter/qwen4-thor-attn-uc-basis.safetensors"`,
+			`QWEN4_THOR_LMHEAD_LORA_PATH: "/models/adapter/qwen4-thor-lmhead-multilingual.safetensors"`,
+			`QWEN4_TMR_ROCE_AR: "1"`,
+			`QWEN4_TMR_ROCE_AR_MAX_BYTES: "67108864"`,
+			`QWEN4_THOR_DUAL_VERIFY: "1"`,
+		} {
+			if !strings.Contains(c, want) {
+				t.Fatalf("%s compose missing %q:\n%s", sn, want, c)
+			}
+		}
+	}
+}
+
+func TestNVFP4UncensoredAutoStartFalseStartRetryAndSwitchToBF16(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		owned           = map[string]bool{}
+		deployedCompose = map[string]string{}
+		runningSvc      = map[string]bool{}
+		failOwnership   = false
+	)
+
+	mockHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		uid := strings.TrimSpace(r.Header.Get("X-HC-User-ID"))
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/capabilities":
+			writeJSON(w, http.StatusOK, HostCapabilities{
+				ProtocolVersion:    "1.0",
+				ArtifactDownloader: "aria2",
+				Capabilities: map[string]bool{
+					"artifactDownload":     true,
+					"selectiveProcessStop": true,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices":
+			writeJSON(w, http.StatusOK, []HostDevice{
+				{SerialNumber: "sn-thor-3", Name: "Thor 3", Model: "NVIDIA Jetson AGX Thor", L4TVersion: "39.2.0", IP: "192.168.1.145", Online: true},
+				{SerialNumber: "sn-thor-4", Name: "Thor 4", Model: "NVIDIA Jetson AGX Thor", L4TVersion: "39.2.0", IP: "192.168.1.198", Online: true},
+			})
+		case len(parts) == 5 && parts[2] == "devices" && parts[4] == "resources":
+			writeJSON(w, http.StatusOK, HostDeviceResources{
+				MemoryTotalBytes:     122 << 30,
+				MemoryAvailableBytes: 118 << 30,
+				VRAMTotalBytes:       122 << 30,
+				VRAMAvailableBytes:   118 << 30,
+				DiskAvailableBytes:   400 << 30,
+				DiskAvailableKnown:   true,
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "status":
+			sn := parts[3]
+			svcs := map[string]HostServiceStatus{}
+			if runningSvc[sn] {
+				svcID := config.DefaultServiceName
+				if sn == "sn-thor-4" {
+					svcID = config.WorkerServiceName
+				}
+				svcs[svcID] = HostServiceStatus{MemoryUsage: 72 << 30}
+			}
+			writeJSON(w, http.StatusOK, HostProcessStatus{Services: svcs})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "stop":
+			runningSvc[parts[3]] = false
+			writeJSON(w, http.StatusOK, map[string]any{"stopped": []string{config.DefaultServiceName}})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "artifacts" && parts[5] == "status":
+			writeJSON(w, http.StatusOK, ArtifactStatus{
+				Root:  "/var/lib/lzc-ai-agent/data/qwen4-35b-a3b-bf16/models",
+				Ready: true,
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "images" && parts[5] == "status":
+			var req ImageStatusRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, ImageStatusResponse{Image: req.Image, ImageID: req.ImageID, Ready: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/optical/prepare":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"serialNumbers": []string{"sn-thor-3", "sn-thor-4"},
+				"txId":          "tx-switch",
+				"transport":     "tmr",
+				"plans":         mockFourRailPlans(),
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "ownership":
+			if failOwnership {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "temporary ownership conflict"})
+				return
+			}
+			sn := parts[3]
+			var req ServiceOwnershipRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			owned[sn+"|"+uid+"|"+req.PackageID+"|"+req.ServiceID] = true
+			writeJSON(w, http.StatusOK, ServiceOwnershipResponse{Registered: true})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "deploy":
+			sn := parts[3]
+			var req DeployServiceRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			deployedCompose[sn] = req.Compose
+			runningSvc[sn] = true
+			writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "progress":
+			writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: config.DefaultServiceName, Stage: "health_check", Progress: 98})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "health":
+			writeJSON(w, http.StatusOK, HealthResponse{
+				Healthy:    true,
+				StatusCode: 200,
+				Body:       fmt.Sprintf(`{"data":[{"id":%q}]}`, config.PublicModelID),
+			})
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer mockHost.Close()
+
+	srv, err := NewServer(mockHost.URL, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	waitTerminal := func(id string) DeploymentRecord {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		var cur DeploymentRecord
+		for time.Now().Before(deadline) {
+			resp := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+id, "u1", "")
+			_ = json.Unmarshal(resp.Body.Bytes(), &cur)
+			if cur.Status == "succeeded" || cur.Status == "stopped" || cur.Status == "failed" {
+				return cur
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("deployment %s timed out in status=%s stage=%s", id, cur.Status, cur.Stage)
+		return cur
+	}
+
+	// 1. Deploy NVFP4 with autoStart=false, fail ownership first, then retry -> reaches stopped preserving variant
+	mu.Lock()
+	failOwnership = true
+	mu.Unlock()
+	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["sn-thor-3","sn-thor-4"],"autoStart":false,"parameters":{"contextLength":3145728,"concurrency":16,"modelProvider":"modelscope","modelVariant":"nvfp4-uncensored"}}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("autoStart=false deploy expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var dep DeploymentRecord
+	_ = json.Unmarshal(rec.Body.Bytes(), &dep)
+	dep = waitTerminal(dep.ID)
+	if dep.Status != "failed" {
+		t.Fatalf("expected failed on ownership conflict, got %s", dep.Status)
+	}
+
+	mu.Lock()
+	failOwnership = false
+	mu.Unlock()
+	retryResp := doAPI(t, srv, http.MethodPost, "/api/v1/deployments/"+dep.ID+"/retry", "u1", "")
+	if retryResp.Code != http.StatusAccepted {
+		t.Fatalf("retry expected 202, got %d (%s)", retryResp.Code, retryResp.Body.String())
+	}
+	dep = waitTerminal(dep.ID)
+	if dep.Status != "stopped" || dep.ModelVariant != config.VariantNVFP4Uncensored || dep.Image != "local/qwen4-35b-a3b-thor:0.3.3" {
+		t.Fatalf("expected stopped nvfp4 record after retry, got status=%s variant=%s image=%s err=%s", dep.Status, dep.ModelVariant, dep.Image, dep.Error)
+	}
+
+	// 2. Start stopped NVFP4 deployment -> launches NVFP4 compose
+	startResp := doAPI(t, srv, http.MethodPost, "/api/v1/deployments/"+dep.ID+"/start", "u1", `{}`)
+	if startResp.Code != http.StatusAccepted {
+		t.Fatalf("start expected 202, got %d (%s)", startResp.Code, startResp.Body.String())
+	}
+	dep = waitTerminal(dep.ID)
+	if dep.Status != "succeeded" || dep.ModelVariant != config.VariantNVFP4Uncensored {
+		t.Fatalf("start nvfp4 failed: status=%s variant=%s err=%s", dep.Status, dep.ModelVariant, dep.Error)
+	}
+	mu.Lock()
+	nvCompose := deployedCompose["sn-thor-3"]
+	mu.Unlock()
+	if !strings.Contains(nvCompose, "image: local/qwen4-35b-a3b-thor:0.3.3") || !strings.Contains(nvCompose, `"/models/nvfp4"`) {
+		t.Fatalf("expected NVFP4 compose after /start, got:\n%s", nvCompose)
+	}
+
+	// 3. Redeploy same Thor pair switching from nvfp4-uncensored -> bf16 (UI sends mode="dual-throughput" + parameters.modelVariant="bf16")
+	conflictResp := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["sn-thor-3","sn-thor-4"],"mode":"dual-throughput","parameters":{"contextLength":3145728,"concurrency":16,"modelProvider":"modelscope","modelVariant":"bf16"}}`)
+	if conflictResp.Code != http.StatusConflict {
+		t.Fatalf("expected 409 stop confirmation when switching active variant, got %d (%s)", conflictResp.Code, conflictResp.Body.String())
+	}
+	switchResp := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["sn-thor-3","sn-thor-4"],"mode":"dual-throughput","stopExisting":true,"parameters":{"contextLength":3145728,"concurrency":16,"modelProvider":"modelscope","modelVariant":"bf16"}}`)
+	if switchResp.Code != http.StatusAccepted {
+		t.Fatalf("switch to bf16 expected 202, got %d (%s)", switchResp.Code, switchResp.Body.String())
+	}
+	var depBF16 DeploymentRecord
+	_ = json.Unmarshal(switchResp.Body.Bytes(), &depBF16)
+	if depBF16.ID != dep.ID || depBF16.ModelVariant != config.VariantBF16 || depBF16.Mode != string(config.ModeFixed) || depBF16.Image != "local/qwen4-35b-a3b-bf16-thor:0.1.3" {
+		t.Fatalf("unexpected switched bf16 record: id=%s (want %s) variant=%s mode=%s image=%s", depBF16.ID, dep.ID, depBF16.ModelVariant, depBF16.Mode, depBF16.Image)
+	}
+	depBF16 = waitTerminal(depBF16.ID)
+	if depBF16.Status != "succeeded" {
+		t.Fatalf("switched bf16 deploy failed: status=%s err=%s", depBF16.Status, depBF16.Error)
+	}
+	mu.Lock()
+	bf16Compose := deployedCompose["sn-thor-3"]
+	mu.Unlock()
+	if !strings.Contains(bf16Compose, "image: local/qwen4-35b-a3b-bf16-thor:0.1.3") || !strings.Contains(bf16Compose, `"--model-path","/model"`) || strings.Contains(bf16Compose, "/models/nvfp4") {
+		t.Fatalf("expected BF16 compose after variant switch, got:\n%s", bf16Compose)
+	}
+}
+
+func TestAsyncTP2DeployGenerationFenceTransient503AndRank1Crash(t *testing.T) {
+	setupLifecycleTestFixtures(t)
+	origDelay := memoryReleasePollInterval
+	_ = origDelay
+
+	for _, tc := range []struct {
+		name              string
+		asyncCap          bool
+		injectDeploy503   bool
+		injectRank1Crash  bool
+		injectNotInstall  bool
+		verifySecondStart bool
+		wantErr           bool
+		wantStopped       bool
+	}{
+		{
+			name:              "async TP2 ignores stale deployId survives 503 and rotates deployId on restart",
+			asyncCap:          true,
+			injectDeploy503:   true,
+			verifySecondStart: true,
+			wantErr:           false,
+		},
+		{
+			name:             "async TP2 detects Rank 1 worker post-start OOM crash and rolls back",
+			asyncCap:         true,
+			injectRank1Crash: true,
+			wantErr:          true,
+			wantStopped:      true,
+		},
+		{
+			name:             "async TP2 fails fast on completed but notinstall container",
+			asyncCap:         true,
+			injectNotInstall: true,
+			wantErr:          true,
+			wantStopped:      true,
+		},
+		{
+			name:     "sync fallback when host lacks asyncServiceDeploy capability",
+			asyncCap: false,
+			wantErr:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var deployReqs []DeployServiceRequest
+			lastDeployID := map[string]string{}
+			var progressPolls int32
+			var primaryPolls atomic.Int32
+			var primaryCompleted atomic.Bool
+			var healthCalledBeforeCompleted atomic.Bool
+			var r1DeployCount atomic.Int32
+			var stopCalls []string
+
+			mockHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/capabilities":
+					caps := map[string]bool{
+						"artifactDownload":     true,
+						"opticalPrepare":       true,
+						"selectiveProcessStop": true,
+					}
+					if tc.asyncCap {
+						caps["asyncServiceDeploy"] = true
+					}
+					writeJSON(w, http.StatusOK, HostCapabilities{
+						ProtocolVersion:    "1",
+						ArtifactDownloader: "aria2",
+						Capabilities:       caps,
+					})
+				case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "ownership":
+					writeJSON(w, http.StatusOK, ServiceOwnershipResponse{Registered: true})
+				case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "deploy":
+					sn := parts[3]
+					var req DeployServiceRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					if sn == "sn-thor-2" && tc.injectDeploy503 && r1DeployCount.Add(1) == 1 {
+						writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "proxy restarting"})
+						return
+					}
+					mu.Lock()
+					deployReqs = append(deployReqs, req)
+					lastDeployID[sn] = req.DeployID
+					mu.Unlock()
+					writeJSON(w, http.StatusAccepted, DeployServiceResponse{
+						Accepted: true,
+						Async:    req.Async,
+						DeployID: req.DeployID,
+					})
+				case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "progress":
+					sn := parts[3]
+					if !tc.asyncCap {
+						writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: r.URL.Query().Get("serviceId"), Stage: "health_check", Progress: 98})
+						return
+					}
+					mu.Lock()
+					curID := lastDeployID[sn]
+					mu.Unlock()
+					n := atomic.AddInt32(&progressPolls, 1)
+					if tc.injectDeploy503 && n >= 2 && n <= 3 {
+						// Simulate transient 502 while polling progress during appai restart.
+						writeJSON(w, http.StatusBadGateway, map[string]string{"error": "bad gateway"})
+						return
+					}
+					if sn == "sn-thor-2" {
+						if tc.injectRank1Crash && n >= 3 {
+							writeJSON(w, http.StatusOK, HostServiceDeployStatus{
+								ServiceID: config.WorkerServiceName,
+								DeployID:  curID,
+								Stage:     "completed",
+								Status:    "complete",
+								Progress:  100,
+								State:     "exited",
+								ExitCode:  137,
+								OOMKilled: true,
+							})
+							return
+						}
+						writeJSON(w, http.StatusOK, HostServiceDeployStatus{
+							ServiceID: config.WorkerServiceName,
+							DeployID:  curID,
+							Stage:     "completed",
+							Status:    "complete",
+							Progress:  100,
+							State:     "running",
+						})
+						return
+					}
+					if tc.injectNotInstall {
+						writeJSON(w, http.StatusOK, HostServiceDeployStatus{
+							ServiceID: config.DefaultServiceName,
+							DeployID:  curID,
+							Stage:     "completed",
+							Status:    "complete",
+							Progress:  100,
+							State:     "notinstall",
+						})
+						return
+					}
+					// Primary (sn-thor-1): first return stale deployId="old-gen" to verify generation fence.
+					pn := primaryPolls.Add(1)
+					switch {
+					case pn == 1:
+						writeJSON(w, http.StatusOK, HostServiceDeployStatus{
+							ServiceID: config.DefaultServiceName,
+							DeployID:  "old-gen",
+							Stage:     "completed",
+							Progress:  100,
+							State:     "running",
+						})
+					case pn <= 3:
+						writeJSON(w, http.StatusOK, HostServiceDeployStatus{
+							ServiceID:         config.DefaultServiceName,
+							DeployID:          curID,
+							Stage:             "loading_weights",
+							Progress:          85,
+							AggregateProgress: true,
+							PhaseProgress:     40,
+						})
+					default:
+						primaryCompleted.Store(true)
+						writeJSON(w, http.StatusOK, HostServiceDeployStatus{
+							ServiceID: config.DefaultServiceName,
+							DeployID:  curID,
+							Stage:     "completed",
+							Status:    "complete",
+							Progress:  100,
+							State:     "running",
+						})
+					}
+				case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "health":
+					if tc.asyncCap && !primaryCompleted.Load() {
+						healthCalledBeforeCompleted.Store(true)
+					}
+					writeJSON(w, http.StatusOK, HealthResponse{
+						Healthy:    true,
+						StatusCode: 200,
+						Body:       fmt.Sprintf(`{"data":[{"id":%q}]}`, config.PublicModelID),
+					})
+				case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "stop":
+					mu.Lock()
+					stopCalls = append(stopCalls, parts[3])
+					mu.Unlock()
+					writeJSON(w, http.StatusOK, map[string]any{"stopped": true})
+				default:
+					writeJSON(w, http.StatusNotFound, map[string]string{"error": "unhandled " + r.URL.Path})
+				}
+			}))
+			defer mockHost.Close()
+
+			srv, err := NewServer(mockHost.URL, t.TempDir())
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			defer srv.Close()
+
+			rec := DeploymentRecord{ID: "dep-async-test", UserID: "u1"}
+			srv.mu.Lock()
+			srv.records[rec.ID] = &rec
+			srv.mu.Unlock()
+
+			devs := []Device{{SerialNumber: "sn-thor-1"}, {SerialNumber: "sn-thor-2"}}
+			err = srv.deployPairAndWaitHealthy(context.Background(), rec, devs, []byte("services:\n  p: {}\n"), []byte("services:\n  w: {}\n"))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if tc.wantStopped && len(stopCalls) == 0 {
+					t.Fatal("expected stopPairServices rollback on Rank 1 crash / notinstall")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("deployPairAndWaitHealthy failed: %v", err)
+			}
+			if tc.asyncCap {
+				if healthCalledBeforeCompleted.Load() {
+					t.Fatal("/services/health was called before Barrier 1 completed!")
+				}
+				if tc.verifySecondStart {
+					primaryPolls.Store(0)
+					primaryCompleted.Store(false)
+					if err := srv.deployPairAndWaitHealthy(context.Background(), rec, devs, []byte("services:\n  p: {}\n"), []byte("services:\n  w: {}\n")); err != nil {
+						t.Fatalf("second deployPairAndWaitHealthy failed: %v", err)
+					}
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if len(deployReqs) < 2 || !deployReqs[0].Async || !strings.HasPrefix(deployReqs[0].DeployID, "dep-async-test-") || !strings.HasSuffix(deployReqs[0].DeployID, "-r1") ||
+					!deployReqs[1].Async || !strings.HasPrefix(deployReqs[1].DeployID, "dep-async-test-") || !strings.HasSuffix(deployReqs[1].DeployID, "-r0") {
+					t.Fatalf("unexpected async deploy requests: %+v", deployReqs)
+				}
+				if tc.verifySecondStart && (len(deployReqs) != 4 || deployReqs[0].DeployID == deployReqs[2].DeployID || deployReqs[1].DeployID == deployReqs[3].DeployID) {
+					t.Fatalf("expected distinct deployIds across repeated start of same record, got %+v", deployReqs)
+				}
+			} else {
+				mu.Lock()
+				defer mu.Unlock()
+				if len(deployReqs) != 2 || deployReqs[0].Async || deployReqs[1].Async {
+					t.Fatalf("expected sync fallback requests, got %+v", deployReqs)
+				}
+			}
+		})
 	}
 }

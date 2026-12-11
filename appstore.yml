@@ -6,14 +6,13 @@ locales:
   zh:
     id: 0
     name: Qwen 4 35B A3B TP2
-    brief: 双台懒猫 AI 算力舱（2 × AGX Thor）100GbE 光口 TMR 零拷贝 TP=2 满血 BF16 多模态大模型，支持 3M 超长上下文与纯 BF16 DFlash2
+    brief: 双台懒猫 AI 算力舱（2 × AGX Thor）100GbE 光口 TMR 零拷贝 TP=2 多模态大模型，可选满血 BF16（最高 3M）或优化版 NVFP4 未审查版（最高 4M 超长上下文）
     description: |
-      Qwen 4 35B A3B TP2 面向两台 128GB 懒猫 AI 算力舱（2 × NVIDIA AGX Thor T5000）深度优化，基于 4×25GbE（100GbE）光口 TMR 零拷贝 RDMA + Blackwell 硬件 PDL 三级重叠、自研 SM110a BF16 TensorCore 核函数与纯 BF16 DFlash2（FA4 环形草稿 KV + 131K 均衡热词表），实现全链路 100% 满血 BF16（零量化）无损推理：
-      - 上下文高达 3M（3,145,728 tokens），单卡纯 BF16 KV 池达 3.37M tokens，整机常驻 108–109 GiB 稳留 13–14 GiB 余量、零页回收
-      - 单流代码解码 98.6 TPS（纯解码 104.1 TPS，瞬时峰值 119.3 TPS），中文散文 55.8 TPS，2 并发 171.3 TPS，4 并发 292.0 TPS（峰值 319.8 TPS），8 并发 250.8 TPS（单流 36.6 TPS）
-      - 1K / 4K / 16K 冷预填充 4,816.8 / 7,989.6 / 8,178.2 TPS，TTFT 132–145ms（1K 0.246s / 4K 0.613s / 16K 2.381s）
-      - 原生支持图文多模态输入、Thinking 思考链与工具调用，深度集成 AI Pod 模型广场一键部署、OpenAI 兼容 API、Pi Agent 配置与 /metrics Token 统计
-    keywords: Qwen4,BF16,TP2,TMR,DFlash2,3M,AGX Thor,AI Pod,多模态,大模型
+      Qwen 4 35B A3B TP2 面向两台 128GB 懒猫 AI 算力舱（2 × NVIDIA AGX Thor T5000）深度优化，基于 4×25GbE（100GbE）光口 TMR 零拷贝 RDMA 与 DFlash2 投机解码，部署时可在参数中自由选择两种双机版本：
+      - 满血 BF16 双机版（零量化）：全链路 100% BF16 无损推理，支持 3M 上下文（3.37M KV 池），单流代码 98.6 TPS，4 并发 292.0 TPS
+      - NVFP4 未审查双机版（高速优化）：内置轻量未审查与多语补丁、硬件视频加速与更低内存占用，支持最高 4M 超长上下文（3M 上下文单机常驻约 72 GiB），16 并发稳定高吞吐
+      - 原生支持图文/视频多模态输入、Thinking 思考链与工具调用，深度集成 AI Pod 模型广场一键部署、OpenAI 兼容 API、Pi Agent 配置与 /metrics Token 统计
+    keywords: Qwen4,BF16,NVFP4,Uncensored,TP2,TMR,DFlash2,3M,4M,AGX Thor,AI Pod,多模态,大模型
     source: https://github.com/manateelazycat/lzc-aipod-qwen4-35b-a3b-bf16
     source_author: AI Pod
     support_pc: true
@@ -29,14 +28,13 @@ locales:
   en:
     id: 0
     name: Qwen 4 35B A3B TP2
-    brief: Dual NVIDIA AGX Thor 100GbE optical TMR zero-copy TP=2 full-precision BF16 multimodal LLM with 3M context and pure BF16 DFlash2
+    brief: Dual NVIDIA AGX Thor 100GbE optical TMR zero-copy TP=2 multimodal LLM with selectable full-precision BF16 (up to 3M) or optimized NVFP4 Uncensored variant (up to 4M context)
     description: |
-      Qwen 4 35B A3B TP2 is engineered for two 128GB LazyCat AI Pods (2 × NVIDIA AGX Thor T5000) over 4×25GbE (100GbE) optical TMR zero-copy RDMA with Blackwell hardware PDL overlap, custom SM110a BF16 TensorCore kernels, and pure-BF16 DFlash2 (FA4 ring draft KV + 131K balanced hot-vocab shortlist) at 100% unquantized BF16 precision:
-      - Up to 3M (3,145,728 tokens) context backed by a 3.37M-token BF16 KV pool (~108–109 GiB per node, 13–14 GiB free headroom, zero page reclaim)
-      - Single-stream code 98.6 TPS (104.1 decode / 119.3 peak), prose 55.8 TPS, 2-way 171.3 TPS, 4-way 292.0 TPS (319.8 peak), 8-way 250.8 TPS (36.6/stream)
-      - Cold 1K / 4K / 16K prefill 4,816.8 / 7,989.6 / 8,178.2 TPS, TTFT 132–145ms (1K 0.246s / 4K 0.613s / 16K 2.381s)
-      - Native vision-language multimodal understanding, thinking reasoning, tool calling, OpenAI-compatible API, Pi Agent config, and /metrics token statistics
-    keywords: Qwen4,BF16,TP2,TMR,DFlash2,3M,AGX Thor,AI Pod,Multimodal,LLM
+      Qwen 4 35B A3B TP2 is engineered for two 128GB LazyCat AI Pods (2 × NVIDIA AGX Thor T5000) over 4×25GbE (100GbE) optical TMR zero-copy RDMA and DFlash2 speculative decoding, letting you choose between two dual-node variants in deployment parameters:
+      - Full-precision BF16 TP=2 (unquantized): 100% unquantized BF16 precision up to 3M context (3.37M KV pool), 98.6 TPS single-stream code, 292.0 TPS at 4-way concurrency
+      - Optimized NVFP4 Uncensored TP=2: lower memory footprint (~72 GiB/node at 3M), supports up to 4M ultra-long context and 16-way concurrency with built-in uncensored & multilingual light adapter and hardware video acceleration
+      - Native multimodal understanding, thinking reasoning, tool calling, OpenAI-compatible API, Pi Agent config, and /metrics token statistics
+    keywords: Qwen4,BF16,NVFP4,Uncensored,TP2,TMR,DFlash2,3M,4M,AGX Thor,AI Pod,Multimodal,LLM
     source: https://github.com/manateelazycat/lzc-aipod-qwen4-35b-a3b-bf16
     source_author: AI Pod
     support_pc: true

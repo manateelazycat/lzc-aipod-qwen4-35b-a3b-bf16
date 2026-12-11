@@ -2,7 +2,7 @@ package config
 
 const (
 	PackageID            = "cloud.lazycat.aipod.qwen4-35b-a3b-bf16"
-	Version              = "0.1.6"
+	Version              = "0.1.7"
 	RuntimeVersion       = "0.1.3"
 	PublicServiceName    = "Qwen 4 35B A3B TP2"
 	PublicModelID        = "qwen4-35b-a3b-bf16"
@@ -26,7 +26,8 @@ const (
 	EngineLlamaCpp = "llamacpp"
 
 	MinContextLength     = 16384
-	MaxContextLength     = 3145728
+	MaxContextLength     = 4194304
+	BF16MaxContextLength = 3145728
 	DefaultContextLength = 3145728
 	ContextLengthStep    = 1024
 	MinConcurrency       = 1
@@ -34,6 +35,10 @@ const (
 	MaxConcurrency       = 16
 	RequiredDeviceCount  = 2
 	DefaultModelProvider = "modelscope"
+
+	VariantBF16            = "bf16"
+	VariantNVFP4Uncensored = "nvfp4-uncensored"
+	DefaultModelVariant    = VariantBF16
 
 	ModeFixed  DeploymentMode = "dual-throughput"
 	ModeCustom DeploymentMode = "custom"
@@ -47,5 +52,5 @@ const (
 type DeploymentMode string
 
 func (m DeploymentMode) Valid() bool {
-	return m == "" || m == ModeFixed || m == ModeCustom
+	return m == "" || m == ModeFixed || m == ModeCustom || string(m) == VariantBF16 || string(m) == VariantNVFP4Uncensored
 }

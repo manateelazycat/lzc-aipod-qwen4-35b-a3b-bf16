@@ -2,5 +2,5 @@ package overlayassets
 
 import "embed"
 
-//go:embed tmr_ar.py tmr_bf16_allreduce.so
+//go:embed tmr_ar.py tmr_bf16_allreduce.so sitecustomize_nvfp4_tp2.py
 var Files embed.FS
