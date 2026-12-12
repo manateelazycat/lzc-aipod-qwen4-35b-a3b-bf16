@@ -248,10 +248,12 @@ func (m *LoadedManifests) ValidateTargetLocked(target string) error {
 	if err := m.ValidateTargetAndVariantLocked(target, config.DefaultModelVariant); err != nil {
 		return err
 	}
-	nvfp4Key := target + "-" + config.VariantNVFP4Uncensored
-	if _, ok := m.Runtimes.Targets[nvfp4Key]; ok {
-		if err := m.ValidateTargetAndVariantLocked(target, config.VariantNVFP4Uncensored); err != nil {
-			return err
+	for _, variant := range []string{config.VariantBF16Uncensored, config.VariantNVFP4Uncensored} {
+		vKey := target + "-" + variant
+		if _, ok := m.Runtimes.Targets[vKey]; ok {
+			if err := m.ValidateTargetAndVariantLocked(target, variant); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -393,9 +395,12 @@ func (m *LoadedManifests) RuntimeImageArtifactForTargetAndVariant(target, provid
 	}, nil
 }
 
-func (m *LoadedManifests) MatchingWarmCache(target, provider string, rt RuntimeTargetManifest, contextLength int) (*RuntimeCacheEntry, *ArtifactFile, error) {
+func (m *LoadedManifests) MatchingWarmCache(target, provider string, rt RuntimeTargetManifest, contextLength, concurrency int) (*RuntimeCacheEntry, *ArtifactFile, error) {
+	if concurrency <= 0 {
+		concurrency = config.MaxConcurrency
+	}
 	for _, entry := range m.Caches.Caches {
-		if entry.Target != target || entry.ContextLength != contextLength || entry.MaxNumSeqs != config.MaxConcurrency {
+		if entry.Target != target || entry.ContextLength != contextLength || entry.MaxNumSeqs != concurrency {
 			continue
 		}
 		if entry.LayoutVersion != 1 || !strings.EqualFold(entry.RuntimeImageSHA256, rt.RuntimeImageSHA256) {

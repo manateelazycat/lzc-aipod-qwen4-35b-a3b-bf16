@@ -338,7 +338,8 @@ func TestEmbeddedManifestsLockedAndMemoryBudgets(t *testing.T) {
 	}{
 		{"thor-t5000-64k", config.TargetThor, 122 << 30, 65536, 0.619, 0.65},
 		{"thor-t5000-131k", config.TargetThor, 122 << 30, 131072, 0.619, 0.65},
-		{"thor-t5000-3m", config.TargetThor, 122 << 30, 3145728, 0.70, 0.826},
+		{"thor-t5000-3m", config.TargetThor, 122 << 30, 3145728, 0.82, 0.826},
+		{"thor-t5000-real-3m", config.TargetThor, 131921547264, 3145728, 0.82, 0.826},
 	}
 	for _, tc := range budgetCases {
 		b := ComputeMemoryBudget(tc.target, tc.deviceBytes, tc.ctx, m)
@@ -352,19 +353,33 @@ func TestEmbeddedManifestsLockedAndMemoryBudgets(t *testing.T) {
 		}
 	}
 
-	// Verify NVFP4 uncensored TP=2 variant locking, group isolation, and lower memory footprint
+	// Verify BF16/NVFP4 uncensored TP=2 variant locking, group isolation, and lower memory footprint
+	if err := m.ValidateTargetAndVariantLocked(config.TargetThor, config.VariantBF16Uncensored); err != nil {
+		t.Fatalf("bf16-uncensored ValidateTargetAndVariantLocked failed: %v", err)
+	}
 	if err := m.ValidateTargetAndVariantLocked(config.TargetThor, config.VariantNVFP4Uncensored); err != nil {
 		t.Fatalf("nvfp4-uncensored ValidateTargetAndVariantLocked failed: %v", err)
 	}
 	bf16Groups := m.GroupsForTargetAndVariant(config.TargetThor, config.VariantBF16)
+	bf16UCGroups := m.GroupsForTargetAndVariant(config.TargetThor, config.VariantBF16Uncensored)
 	nvfp4Groups := m.GroupsForTargetAndVariant(config.TargetThor, config.VariantNVFP4Uncensored)
 	if len(bf16Groups) != 2 {
 		t.Fatalf("expected 2 bf16 groups (model+draft), got %d", len(bf16Groups))
+	}
+	if len(bf16UCGroups) != 3 {
+		t.Fatalf("expected 3 bf16-uncensored groups (model+draft+adapter), got %d", len(bf16UCGroups))
 	}
 	if len(nvfp4Groups) != 3 {
 		t.Fatalf("expected 3 nvfp4-uncensored groups (model-nvfp4+draft+adapter), got %d", len(nvfp4Groups))
 	}
 	bf16Budget3M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, 3145728, config.VariantBF16, m)
+	bf16UCBudget3M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, 3145728, config.VariantBF16Uncensored, m)
+	if bf16UCBudget3M.TotalCapacityTooSmall || bf16UCBudget3M.RequiredBytes != bf16Budget3M.RequiredBytes {
+		t.Fatalf("expected bf16-uncensored 3M budget equal to bf16 (%d), got %+v", bf16Budget3M.RequiredBytes, bf16UCBudget3M)
+	}
+	if bf16UC4M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, config.MaxContextLength, config.VariantBF16Uncensored, m); !bf16UC4M.TotalCapacityTooSmall {
+		t.Fatalf("expected bf16-uncensored 4M on 122 GiB Thor rejected via TotalCapacityTooSmall")
+	}
 	nvfp4Budget3M := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, 3145728, config.VariantNVFP4Uncensored, m)
 	if nvfp4Budget3M.TotalCapacityTooSmall {
 		t.Fatalf("nvfp4-uncensored 3M unexpectedly marked too small: %s", nvfp4Budget3M.CapacityError)
@@ -419,13 +434,45 @@ func TestEmbeddedManifestsLockedAndMemoryBudgets(t *testing.T) {
 		t.Fatalf("expected 64 GiB device rejected for nvfp4-uncensored TP=2")
 	}
 
-	// Verify cache directory isolation between BF16 and NVFP4-Uncensored
+	// Verify cache directory reuse (bf16 <-> bf16-uncensored) & isolation from nvfp4-uncensored
 	bf16RT, _ := m.RuntimeTargetForTargetAndVariant(config.TargetThor, config.VariantBF16)
+	bf16UCRT, _ := m.RuntimeTargetForTargetAndVariant(config.TargetThor, config.VariantBF16Uncensored)
 	nvfp4RT, _ := m.RuntimeTargetForTargetAndVariant(config.TargetThor, config.VariantNVFP4Uncensored)
 	bf16Cache := BuildCacheDirectoryName(config.TargetThor, bf16RT, nil, deploymentSettings{ContextLength: config.DefaultContextLength, Concurrency: 16, ModelVariant: config.VariantBF16})
+	bf16UCCache := BuildCacheDirectoryName(config.TargetThor, bf16UCRT, nil, deploymentSettings{ContextLength: config.DefaultContextLength, Concurrency: 16, ModelVariant: config.VariantBF16Uncensored})
 	nvfp4Cache := BuildCacheDirectoryName(config.TargetThor, nvfp4RT, nil, deploymentSettings{ContextLength: config.DefaultContextLength, Concurrency: 16, ModelVariant: config.VariantNVFP4Uncensored})
+	if bf16UCCache != bf16Cache {
+		t.Fatalf("expected bf16-uncensored to share prewarm cache with bf16 (%q), got %q", bf16Cache, bf16UCCache)
+	}
 	if bf16Cache == nvfp4Cache || !strings.Contains(nvfp4Cache, config.VariantNVFP4Uncensored) {
 		t.Fatalf("expected isolated cache dirs for bf16 (%q) vs nvfp4 (%q)", bf16Cache, nvfp4Cache)
+	}
+
+	// Verify locked dual-source TP=2 warm caches match bf16, bf16-uncensored (shared fingerprint), and nvfp4-uncensored (3M & 4M)
+	if len(m.Caches.Caches) != 3 {
+		t.Fatalf("expected 3 locked caches in caches.json, got %d", len(m.Caches.Caches))
+	}
+	for _, prov := range []string{"huggingface", "modelscope"} {
+		ceBF16, afBF16, err := m.MatchingWarmCache(config.TargetThor, prov, bf16RT, config.DefaultContextLength, 16)
+		if err != nil || ceBF16 == nil || afBF16 == nil {
+			t.Fatalf("MatchingWarmCache(bf16, %s) failed: ce=%v af=%v err=%v", prov, ceBF16, afBF16, err)
+		}
+		ceBF16UC, afBF16UC, err := m.MatchingWarmCache(config.TargetThor, prov, bf16UCRT, config.DefaultContextLength, 16)
+		if err != nil || ceBF16UC == nil || afBF16UC == nil {
+			t.Fatalf("MatchingWarmCache(bf16-uncensored, %s) failed: ce=%v af=%v err=%v", prov, ceBF16UC, afBF16UC, err)
+		}
+		if ceBF16.Fingerprint != ceBF16UC.Fingerprint || afBF16.SHA256 != afBF16UC.SHA256 {
+			t.Fatalf("expected bf16 and bf16-uncensored (%s) to resolve identical warm cache, got %q vs %q", prov, ceBF16.Fingerprint, ceBF16UC.Fingerprint)
+		}
+		for _, ctxLen := range []int{config.DefaultContextLength, config.MaxContextLength} {
+			ceNV, afNV, err := m.MatchingWarmCache(config.TargetThor, prov, nvfp4RT, ctxLen, 16)
+			if err != nil || ceNV == nil || afNV == nil {
+				t.Fatalf("MatchingWarmCache(nvfp4-uncensored, %s, ctx=%d) failed: ce=%v af=%v err=%v", prov, ctxLen, ceNV, afNV, err)
+			}
+			if ceNV.Fingerprint == ceBF16.Fingerprint {
+				t.Fatalf("expected distinct warm-cache fingerprint for nvfp4-uncensored vs bf16")
+			}
+		}
 	}
 
 	// Verify NVFP4 rank 1 worker & TCP fallback compose generation
@@ -471,13 +518,16 @@ func TestEmbeddedManifestsLockedAndMemoryBudgets(t *testing.T) {
 	for _, p := range desc.Parameters {
 		if p.ID == "modelVariant" {
 			foundVariantParam = true
-			if len(p.Options) != 2 || p.Options[0].Value != config.VariantBF16 || p.Options[1].Value != config.VariantNVFP4Uncensored {
+			if len(p.Options) != 3 || p.Options[0].Value != config.VariantBF16 || p.Options[1].Value != config.VariantBF16Uncensored || p.Options[2].Value != config.VariantNVFP4Uncensored {
 				t.Fatalf("unexpected modelVariant options: %+v", p.Options)
 			}
 		}
 	}
 	if !foundVariantParam {
 		t.Fatalf("descriptor missing modelVariant parameter")
+	}
+	if _, ok := desc.RuntimeImages[config.TargetThor+"-"+config.VariantBF16Uncensored]; !ok {
+		t.Fatalf("descriptor missing thor-bf16-uncensored runtimeImage")
 	}
 	if _, ok := desc.RuntimeImages[config.TargetThor+"-"+config.VariantNVFP4Uncensored]; !ok {
 		t.Fatalf("descriptor missing thor-nvfp4-uncensored runtimeImage")

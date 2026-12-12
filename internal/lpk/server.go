@@ -303,7 +303,7 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 		rawRT := s.manifests.Runtimes.Targets[config.TargetThor]
 		defaultRT = toRuntimeImageDescriptor(rawRT)
 	}
-	for _, target := range []string{config.TargetThor, config.TargetThor + "-" + config.VariantNVFP4Uncensored, config.TargetOrinJP7, config.TargetOrinJP6} {
+	for _, target := range []string{config.TargetThor, config.TargetThor + "-" + config.VariantBF16Uncensored, config.TargetThor + "-" + config.VariantNVFP4Uncensored, config.TargetOrinJP7, config.TargetOrinJP6} {
 		if rt, ok := s.manifests.Runtimes.Targets[target]; ok {
 			runtimeImages[target] = toRuntimeImageDescriptor(rt)
 		}
@@ -377,7 +377,7 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 				Max:         config.MaxContextLength,
 				Step:        config.ContextLengthStep,
 				Fixed:       false,
-				Description: "支持 16K–4M 上下文，默认 3M（NVFP4 未审查版支持至 4M，满血 BF16 支持至 3M，1024 tokens 步长）",
+				Description: "支持 16K–4M 上下文，默认 3M（NVFP4 未审查版支持至 4M，满血 BF16 / BF16 未审查版支持至 3M，1024 tokens 步长）",
 			},
 			{
 				ID:          "modelVariant",
@@ -385,9 +385,10 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 				Type:        "select",
 				Default:     config.DefaultModelVariant,
 				Fixed:       false,
-				Description: "可选择满血 BF16（零量化原版）或优化后的 NVFP4 未审查版（内置未审查与多语补丁、低显存高吞吐与硬件视频加速）",
+				Description: "可选满血 BF16（原版）、满血 BF16 未审查版（全精度零量化 + 轻量注意力子空间消融与多语补丁）或 NVFP4 未审查版（低显存高吞吐、支持 4M 上下文与硬件视频加速）",
 				Options: []ParameterOptionDescriptor{
 					{Value: config.VariantBF16, Label: "满血 BF16（零量化）"},
+					{Value: config.VariantBF16Uncensored, Label: "满血 BF16 未审查版（全精度）"},
 					{Value: config.VariantNVFP4Uncensored, Label: "NVFP4 未审查版（高速优化）"},
 				},
 			},
@@ -456,6 +457,15 @@ func (s *Server) handleDescriptor(w http.ResponseWriter, _ *http.Request) {
 				Pros:        []string{"更低内存占用与更高双机解码吞吐，轻松支持 4M 超长上下文与 16 路并发", "内置未审查与多语轻量补丁，大幅降低敏感与长上下文误拒", "支持文本、思考、工具调用、图像与 Thor 硬件视频加速"},
 				Cons:        []string{"需要 2 台直连 4 路光口的 AGX Thor 128GB 算力舱"},
 				Image:       runtimeImages[config.TargetThor+"-"+config.VariantNVFP4Uncensored].Image,
+			},
+			{
+				ID:          config.VariantBF16Uncensored,
+				Title:       "满血 BF16 未审查双机版",
+				MaxNumSeqs:  config.MaxConcurrency,
+				Description: "双台 AGX Thor 128GB 通过 4 路光口建立 TP=2 张量并行，零量化加载全精度 BF16 权重并合入轻量注意力子空间消融与多语补丁（0 运行时开销），兼顾无损数学推理、3M 上下文与极低误拒率。",
+				Pros:        []string{"全精度 BF16 零量化加载，无额外运行时延迟", "合入 19.2 MB 未审查与多语轻量补丁 + 思考/工具死循环统一防护", "共享满血 BF16 预热缓存，支持文本、思考、工具调用与不限张数图像输入"},
+				Cons:        []string{"需要 2 台直连 4 路光口的 AGX Thor 128GB 算力舱，权重与补丁约 114 GB"},
+				Image:       runtimeImages[config.TargetThor+"-"+config.VariantBF16Uncensored].Image,
 			},
 			{
 				ID:          config.VariantBF16,
@@ -747,6 +757,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.mu.RUnlock()
+		s.enrichDeploymentRecords(r.Context(), items, userID)
 		sort.Slice(items, func(i, j int) bool {
 			return items[i].StartedAt.After(items[j].StartedAt)
 		})
@@ -952,6 +963,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 		if rem1 < remMem {
 			remMem = rem1
 		}
+		estDisk, estReclaim, _ := s.estimatedNodeDiskUsage(primary.target, settings.ModelVariant)
 		now := time.Now().UTC()
 		*rec = DeploymentRecord{
 			ID:                   rec.ID,
@@ -973,6 +985,9 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
 			Parameters:           map[string]any{"contextLength": settings.ContextLength, "concurrency": settings.Concurrency, "modelProvider": settings.ModelProvider, "modelVariant": settings.ModelVariant},
 			EstimatedMemoryBytes: estMem,
 			RemainingMemoryBytes: remMem,
+			DiskUsageBytes:       estDisk,
+			ReclaimableBytes:     estReclaim,
+			DiskUsageEstimated:   estDisk > 0,
 			MaxConcurrency:       config.MaxConcurrency,
 			Image:                rt.Image,
 			Status:               "queued",
@@ -1030,7 +1045,9 @@ func (s *Server) handleDeploymentItem(w http.ResponseWriter, r *http.Request) {
 			}
 			cp := cloneRecord(rec)
 			s.mu.RUnlock()
-			writeJSON(w, http.StatusOK, cp)
+			single := []DeploymentRecord{cp}
+			s.enrichDeploymentRecords(r.Context(), single, userID)
+			writeJSON(w, http.StatusOK, single[0])
 		case http.MethodPatch:
 			s.handlePatchDeployment(w, r, id, userID)
 		case http.MethodDelete:
@@ -2034,8 +2051,9 @@ func (s *Server) flushLocked() error {
 }
 
 func deploymentModeForVariant(variant string) string {
-	if strings.EqualFold(strings.TrimSpace(variant), config.VariantNVFP4Uncensored) {
-		return config.VariantNVFP4Uncensored
+	v := strings.ToLower(strings.TrimSpace(variant))
+	if v == config.VariantNVFP4Uncensored || v == config.VariantBF16Uncensored {
+		return v
 	}
 	return string(config.ModeFixed)
 }
@@ -2047,8 +2065,8 @@ func cloneRecord(r *DeploymentRecord) DeploymentRecord {
 	}
 	if cp.Mode == "" || cp.Mode == string(config.ModeCustom) {
 		cp.Mode = deploymentModeForVariant(cp.ModelVariant)
-	} else if cp.ModelVariant == config.VariantNVFP4Uncensored && cp.Mode == string(config.ModeFixed) {
-		cp.Mode = config.VariantNVFP4Uncensored
+	} else if (cp.ModelVariant == config.VariantNVFP4Uncensored || cp.ModelVariant == config.VariantBF16Uncensored) && cp.Mode == string(config.ModeFixed) {
+		cp.Mode = cp.ModelVariant
 	}
 	cp.SerialNumbers = append([]string(nil), r.SerialNumbers...)
 	if r.OpticalNetwork != nil {

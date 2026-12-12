@@ -210,3 +210,9 @@
 5. **完整 `Deploy -> Stop -> Start` 生命周期加固与端到端复验**：
    - 在实测 `Stop -> Start` 同记录重启时，发现 `qwen4-bf16` 原先按固定 `record.ID` 生成 `deployId` 会与 Agent 终态幂等锁冲突；随后为控制器增加每次启动独立的 `newDeployAttemptID` 与 `state=notinstall` 快速失败，并在 `lzc-jetson` Agent 的 `stop`/`delete`/`ownedUninstall`/`processStop` 补充 `deployProgressStore.Clear()` 及 60s 终态幂等窗口限制。
    - 复验 `662574b206f76099afa08a86` 全流程：`Deploy`（`171.5s`, `202` 受理 `169.883µs`）→ `Stop`（`stopped`, 容器清空）→ `Start`（`179.2s`, `202` 受理 `272.515µs`, `KV Cache: 4,616,448` tokens）；随后 `verify_restored.py` 全量通过（`410`/`4386`/`tool_call`、`zh think=False/True` `211.06`/`135.30 tok/s`、`C=8`/`C=16` `sum_dec` `587.11`/`782.27 tok/s`、冷态 `~4K`/`~24K`/`~64K` Prefill `6,081.1`/`5,844.0`/`6,075.9 tok/s`、后置 `410` `168.6 tok/s`，容器日志零错误）。
+
+## 10. `v0.1.8` 全精度 BF16 未审查版接入、单机五波修复移植与全量回归（2026-12-11）
+
+1. **新增可选变体 `bf16-uncensored`**：基于双机 A/B 对照结果（Static `alpha=1.42, taper=0.18` + TP 分片 `lm_head` 多语 LoRA vs `TP2-Attn-CAST seq_latch`），正式集成全精度零量化未审查变体（复用原版 `bf16` 权重/轻量 19.2 MB 适配器与 `cold-thor-c851c1553862-3145728-16` 预热缓存，`0.825` 显存预算分配 `3.32M+` KV tokens）。
+2. **`nvfp4-uncensored` & `bf16` 统一加固**：合入 `fp8_no_gdn_in`、`qwen4_think_guard` 统一死循环/工具重复截断、K31 Watchdog 风险标志强制置零、`qsa_opt` `int32` 强转与取消 `--limit-mm-data-per-request` 4 图限制。
+3. **完整数据与 A/B 分析见**：[docs/tp2-uncensored-exploration-and-regression-20261211.md](file:///home/redeveder/lzc-aipod-qwen4-35b-a3b-bf16/docs/tp2-uncensored-exploration-and-regression-20261211.md) 与 [docs/tp2-uncensored-regression-20261211.json](file:///home/redeveder/lzc-aipod-qwen4-35b-a3b-bf16/docs/tp2-uncensored-regression-20261211.json)。

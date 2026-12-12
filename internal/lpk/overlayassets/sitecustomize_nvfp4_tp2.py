@@ -1,4 +1,5 @@
-"""TP=2 RoCE TMR + Sharded Verify/Draft + TP-sharded Uncensored LoRA overlay for Qwen4-35B-A3B NVFP4 on Thor SM110."""
+"""TP=2 RoCE TMR + Sharded Verify/Draft + TP-sharded Uncensored LoRA overlay + W8A8-FP8/Think/Content guards for Qwen4-35B-A3B NVFP4 on Thor SM110."""
+import ctypes
 import functools
 import importlib.abc
 import importlib.util
@@ -6,61 +7,72 @@ import os
 import sys
 
 _OVERLAY_DIR = os.environ.get("QWEN4_BF16_OVERLAY_DIR", "/opt/qwen4-tp2/overlay")
-_BASE_SC = "/opt/sglang/lib/python3.12/site-packages/sitecustomize.py"
-if os.path.exists(_BASE_SC):
-    _spec = importlib.util.spec_from_file_location("_base_sitecustomize", _BASE_SC)
-    _mod = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_mod)
-
 if _OVERLAY_DIR not in sys.path:
     sys.path.insert(0, _OVERLAY_DIR)
 
-os.environ["SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH"] = "0"
 
-
-def _patch_qsa_prefill_int32(mod):
-    """Ensure FlashAttention varlen cu_seqlens_* are always torch.int32 under QSA prefix-cache reuse."""
-    orig_resolve = getattr(mod, "_resolve_flash_attn_varlen_func", None)
-    if orig_resolve is None or getattr(orig_resolve, "_thor_int32_wrapped", False):
+def _allow_pyspy_attach() -> None:
+    if os.environ.get("QWEN4_THOR_ALLOW_PYSPY", "1").strip().lower() in ("", "0", "off", "false", "no"):
         return
-    import functools
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _harden_k31_dflash_env() -> None:
+    if os.environ.get("QWEN4_THOR_ALLOW_K31_DFLASH_OPT", "0").strip().lower() not in ("", "0", "off", "false", "no"):
+        return
+    for key in (
+        "SGLANG_OPT_DFLASH_AUX_GRAPH",
+        "SGLANG_OPT_DFLASH_AUX_OVERLAP",
+        "SGLANG_OPT_DFLASH_COMMIT_METADATA",
+        "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
+        "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
+        "SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR",
+        "SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN",
+        "TRTLLM_ENABLE_PDL",
+    ):
+        os.environ[key] = "0"
+
+
+_allow_pyspy_attach()
+_harden_k31_dflash_env()
+
+
+def _patch_qsa_backend_int32(mod) -> None:
+    orig_resolve = getattr(mod, "_resolve_flash_attn_varlen_func", None)
+    if orig_resolve is None or getattr(orig_resolve, "_qsa_int32_patched", False):
+        return
 
     @functools.wraps(orig_resolve)
     def _wrapped_resolve(*args, **kwargs):
         fa = orig_resolve(*args, **kwargs)
-        if fa is None or getattr(fa, "_thor_int32_guarded", False):
+        if fa is None or getattr(fa, "_qsa_int32_wrapped", False):
             return fa
         import torch
 
-        def _cast_cu(x):
-            if x is not None and hasattr(x, "dtype") and x.dtype != torch.int32:
-                return x.to(torch.int32)
-            return x
-
         @functools.wraps(fa)
-        def _safe_fa(*fa_args, **fa_kwargs):
-            for k in ("cu_seqlens_q", "cu_seqlens_k", "seqused_q", "seqused_k"):
-                if k in fa_kwargs and fa_kwargs[k] is not None:
-                    fa_kwargs[k] = _cast_cu(fa_kwargs[k])
+        def _wrapped_fa(*fa_args, **fa_kwargs):
+            cq = fa_kwargs.get("cu_seqlens_q")
+            if cq is not None and getattr(cq, "dtype", None) != torch.int32:
+                fa_kwargs["cu_seqlens_q"] = cq.to(torch.int32)
+            ck = fa_kwargs.get("cu_seqlens_k")
+            if ck is not None and getattr(ck, "dtype", None) != torch.int32:
+                fa_kwargs["cu_seqlens_k"] = ck.to(torch.int32)
             return fa(*fa_args, **fa_kwargs)
 
-        _safe_fa._thor_int32_guarded = True
-        return _safe_fa
+        _wrapped_fa._qsa_int32_wrapped = True
+        return _wrapped_fa
 
-    _wrapped_resolve._thor_int32_wrapped = True
+    _wrapped_resolve._qsa_int32_patched = True
     mod._resolve_flash_attn_varlen_func = _wrapped_resolve
-    sys.stderr.write(f"[qwen4_tp2 pid={os.getpid()}] patched QSA _resolve_flash_attn_varlen_func -> torch.int32 cu_seqlens coercion\n")
-    sys.stderr.flush()
-
-
-_patch_qsa_backend_int32 = _patch_qsa_prefill_int32
 
 
 if "sglang.srt.layers.attention.qwen_sparse_attn_backend" in sys.modules:
-    _patch_qsa_prefill_int32(sys.modules["sglang.srt.layers.attention.qwen_sparse_attn_backend"])
+    _patch_qsa_backend_int32(sys.modules["sglang.srt.layers.attention.qwen_sparse_attn_backend"])
 else:
-    import importlib.abc
-
     class _QsaInt32Finder(importlib.abc.MetaPathFinder):
         def __init__(self):
             self._done = False
@@ -69,7 +81,7 @@ else:
             if self._done or fullname != "sglang.srt.layers.attention.qwen_sparse_attn_backend":
                 return None
             idx = sys.meta_path.index(self)
-            for finder in sys.meta_path[idx + 1:]:
+            for finder in sys.meta_path[idx + 1 :]:
                 sp = finder.find_spec(fullname, path, target)
                 if sp is not None and sp.loader is not None:
                     orig_exec = sp.loader.exec_module
@@ -77,13 +89,19 @@ else:
                     def _exec(m, _orig=orig_exec):
                         _orig(m)
                         self._done = True
-                        _patch_qsa_prefill_int32(m)
+                        _patch_qsa_backend_int32(m)
 
                     sp.loader.exec_module = _exec
                     return sp
             return None
 
     sys.meta_path.insert(0, _QsaInt32Finder())
+
+_BASE_SC = "/opt/sglang/lib/python3.12/site-packages/sitecustomize.py"
+if os.path.exists(_BASE_SC):
+    _spec = importlib.util.spec_from_file_location("_base_sitecustomize", _BASE_SC)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
 
 
 def _patch_nvfp4_lmhead_lora_tp(nvfp4_mod):
@@ -490,13 +508,21 @@ def _patch_dflash_worker_tp2(mod):
                                     ema = 3.6
                         low_thresh = low_up if prev_w == 4 else low_down
                         self._thor_force_w8 = ema >= low_thresh
-                res = orig_fwd(
-                    self,
-                    batch,
-                    on_publish=on_publish,
-                    grammar_barrier=grammar_barrier,
-                    pp_proxy_tensors=pp_proxy_tensors,
-                )
+                force_lp_w8 = bool(batch is not None and getattr(batch, "return_logprob", False))
+                prev_lp_w8 = getattr(self, "_thor_force_w8", False)
+                if force_lp_w8:
+                    self._thor_force_w8 = True
+                try:
+                    res = orig_fwd(
+                        self,
+                        batch,
+                        on_publish=on_publish,
+                        grammar_barrier=grammar_barrier,
+                        pp_proxy_tensors=pp_proxy_tensors,
+                    )
+                finally:
+                    if force_lp_w8:
+                        self._thor_force_w8 = prev_lp_w8
                 if getattr(self, "_thor_dual_has_prev", False):
                     ev = getattr(self, "_thor_dual_stats_ev", None)
                     if ev is None:
@@ -591,3 +617,12 @@ elif os.environ.get("QWEN4_THOR_DUAL_VERIFY", "0") == "1" or os.environ.get("QWE
             return None
 
     sys.meta_path.insert(0, _DflashWorkerTp2Finder())
+
+
+try:
+    import qwen4_think_guard
+
+    qwen4_think_guard.arm_hooks()
+except Exception as exc:
+    sys.stderr.write(f"[qwen4_tp2 pid={os.getpid()}] WARNING: failed to arm qwen4_think_guard: {exc}\n")
+    sys.stderr.flush()

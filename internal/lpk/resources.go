@@ -194,14 +194,16 @@ func ComputeMemoryBudgetForVariant(target string, totalDeviceBytes int64, contex
 	// and NVFP4 scales smoothly up to 4M with headroom for expandable CUDA segments.
 	maxUtil := gpuUtil
 	if totalDeviceBytes > 0 {
-		// In SGLang, mem_fraction_static covers per-rank weights + replicated draft + KV pool + Mamba state.
-		staticHeadroom := int64(4 << 30)
+		// In SGLang, mem_fraction_static covers per-rank weights + replicated draft + KV pool + Mamba state + QSA indexer.
+		staticHeadroom := int64(11 << 30)
+		staticKVExtra := int64(contextLength) * 2048 // BF16 QSA indexer (~2,048 B/tok)
 		if isNVFP4 {
 			// Hardware-calibrated on dual Thor T5000 (C=16, mamba=128): accounts for QSA indexer +
 			// DFlash2 metadata so 4M (4,194,304) allocates ~4.35M KV tokens (~0.674 mem_fraction_static).
 			staticHeadroom = 8704 << 20
+			staticKVExtra = 0
 		}
-		staticTargetBytes := weightsBytes + draftBytes + linearStateBytes + fullKVBytes + staticHeadroom
+		staticTargetBytes := weightsBytes + draftBytes + linearStateBytes + fullKVBytes + staticKVExtra + staticHeadroom
 		neededUtil := float64(staticTargetBytes) / float64(totalDeviceBytes)
 		if neededUtil < minUtilFloor {
 			neededUtil = minUtilFloor

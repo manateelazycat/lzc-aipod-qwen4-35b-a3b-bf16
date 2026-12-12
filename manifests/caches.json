@@ -1,5 +1,75 @@
 {
   "schema": "model-host.runtime-caches.v1",
   "status": "released",
-  "caches": {}
+  "caches": {
+    "thor-bf16-3145728": {
+      "target": "thor",
+      "name": "qwen4-35b-a3b-bf16-thor-tp2-cache-0.1.3.tar.gz",
+      "size": 8487621,
+      "sha256": "6454b3c51a0b74702f2c8fe79b946bb1f51eebf7111ec40df944cf6937679785",
+      "fingerprint": "463e0eacec0fcff93bf4f12b2b890bf38e6308cc1830b68abbaff5b20a222cc3",
+      "runtimeImageSha256": "c851c1553862da6cf79e2289fdd1a50bc155bdf7dab963ae50794204e51e831f",
+      "layoutVersion": 1,
+      "contextLength": 3145728,
+      "maxNumSeqs": 16,
+      "sources": {
+        "huggingface": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "1b7ef5a96e96afa848837f71a018f4526768c960",
+          "path": "thor/qwen4-35b-a3b-bf16-thor-tp2-cache-0.1.3.tar.gz"
+        },
+        "modelscope": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "8b8d77dc3b48ff5eb52bca1a56ae417a9d972712",
+          "path": "thor/qwen4-35b-a3b-bf16-thor-tp2-cache-0.1.3.tar.gz"
+        }
+      }
+    },
+    "thor-nvfp4-3145728": {
+      "target": "thor",
+      "name": "qwen4-35b-a3b-nvfp4-thor-tp2-cache-3m-0.3.3.tar.gz",
+      "size": 9651746,
+      "sha256": "27085d6b5089bb01a72a4520212bbd6aef8548410159efabd846142bee61a85d",
+      "fingerprint": "3f7c3a812fe557bcedf6634dccedd908eb3a4ed0e26ac359981b2428c2501f49",
+      "runtimeImageSha256": "e74a993c92d53ba3ca5b4c4616628f385413b5cbb1f1e0dc66d7f40ea17f014f",
+      "layoutVersion": 1,
+      "contextLength": 3145728,
+      "maxNumSeqs": 16,
+      "sources": {
+        "huggingface": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "1b7ef5a96e96afa848837f71a018f4526768c960",
+          "path": "thor/qwen4-35b-a3b-nvfp4-thor-tp2-cache-3m-0.3.3.tar.gz"
+        },
+        "modelscope": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "8b8d77dc3b48ff5eb52bca1a56ae417a9d972712",
+          "path": "thor/qwen4-35b-a3b-nvfp4-thor-tp2-cache-3m-0.3.3.tar.gz"
+        }
+      }
+    },
+    "thor-nvfp4-4194304": {
+      "target": "thor",
+      "name": "qwen4-35b-a3b-nvfp4-thor-tp2-cache-4m-0.3.3.tar.gz",
+      "size": 9651746,
+      "sha256": "64adca71c95fca55378f6d39105685bfdd1d92676ecd83374e6b05df7f5a8117",
+      "fingerprint": "c018a2c8ef68dd3628d0eb547961ae2bf4f5beaaafb8ea73100d4645c3ed3b14",
+      "runtimeImageSha256": "e74a993c92d53ba3ca5b4c4616628f385413b5cbb1f1e0dc66d7f40ea17f014f",
+      "layoutVersion": 1,
+      "contextLength": 4194304,
+      "maxNumSeqs": 16,
+      "sources": {
+        "huggingface": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "1b7ef5a96e96afa848837f71a018f4526768c960",
+          "path": "thor/qwen4-35b-a3b-nvfp4-thor-tp2-cache-4m-0.3.3.tar.gz"
+        },
+        "modelscope": {
+          "repository": "manateelazycat/Qwen4-35B-A3B-Runtime",
+          "revision": "8b8d77dc3b48ff5eb52bca1a56ae417a9d972712",
+          "path": "thor/qwen4-35b-a3b-nvfp4-thor-tp2-cache-4m-0.3.3.tar.gz"
+        }
+      }
+    }
+  }
 }

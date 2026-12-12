@@ -6,10 +6,11 @@ locales:
   zh:
     id: 0
     name: Qwen 4 35B A3B TP2
-    brief: 双台懒猫 AI 算力舱（2 × AGX Thor）100GbE 光口 TMR 零拷贝 TP=2 多模态大模型，可选满血 BF16（最高 3M）或优化版 NVFP4 未审查版（最高 4M 超长上下文）
+    brief: 双台懒猫 AI 算力舱（2 × AGX Thor）100GbE 光口 TMR 零拷贝 TP=2 多模态大模型，可选满血 BF16、满血 BF16 未审查版（最高 3M）或优化版 NVFP4 未审查版（最高 4M 超长上下文）
     description: |
-      Qwen 4 35B A3B TP2 面向两台 128GB 懒猫 AI 算力舱（2 × NVIDIA AGX Thor T5000）深度优化，基于 4×25GbE（100GbE）光口 TMR 零拷贝 RDMA 与 DFlash2 投机解码，部署时可在参数中自由选择两种双机版本：
+      Qwen 4 35B A3B TP2 面向两台 128GB 懒猫 AI 算力舱（2 × NVIDIA AGX Thor T5000）深度优化，基于 4×25GbE（100GbE）光口 TMR 零拷贝 RDMA 与 DFlash2 投机解码，部署时可在参数中自由选择三种双机版本：
       - 满血 BF16 双机版（零量化）：全链路 100% BF16 无损推理，支持 3M 上下文（3.37M KV 池），单流代码 98.6 TPS，4 并发 292.0 TPS
+      - 满血 BF16 未审查双机版（全精度）：保持零量化 BF16 无损数学与代码精度，合入轻量未审查与多语补丁，极低误拒
       - NVFP4 未审查双机版（高速优化）：内置轻量未审查与多语补丁、硬件视频加速与更低内存占用，支持最高 4M 超长上下文（3M 上下文单机常驻约 72 GiB），16 并发稳定高吞吐
       - 原生支持图文/视频多模态输入、Thinking 思考链与工具调用，深度集成 AI Pod 模型广场一键部署、OpenAI 兼容 API、Pi Agent 配置与 /metrics Token 统计
     keywords: Qwen4,BF16,NVFP4,Uncensored,TP2,TMR,DFlash2,3M,4M,AGX Thor,AI Pod,多模态,大模型
@@ -28,10 +29,11 @@ locales:
   en:
     id: 0
     name: Qwen 4 35B A3B TP2
-    brief: Dual NVIDIA AGX Thor 100GbE optical TMR zero-copy TP=2 multimodal LLM with selectable full-precision BF16 (up to 3M) or optimized NVFP4 Uncensored variant (up to 4M context)
+    brief: Dual NVIDIA AGX Thor 100GbE optical TMR zero-copy TP=2 multimodal LLM with selectable full-precision BF16, BF16 Uncensored (up to 3M), or optimized NVFP4 Uncensored variant (up to 4M context)
     description: |
-      Qwen 4 35B A3B TP2 is engineered for two 128GB LazyCat AI Pods (2 × NVIDIA AGX Thor T5000) over 4×25GbE (100GbE) optical TMR zero-copy RDMA and DFlash2 speculative decoding, letting you choose between two dual-node variants in deployment parameters:
+      Qwen 4 35B A3B TP2 is engineered for two 128GB LazyCat AI Pods (2 × NVIDIA AGX Thor T5000) over 4×25GbE (100GbE) optical TMR zero-copy RDMA and DFlash2 speculative decoding, letting you choose between three dual-node variants in deployment parameters:
       - Full-precision BF16 TP=2 (unquantized): 100% unquantized BF16 precision up to 3M context (3.37M KV pool), 98.6 TPS single-stream code, 292.0 TPS at 4-way concurrency
+      - Full-precision BF16 Uncensored TP=2: keeps full unquantized BF16 math/coding fidelity with lightweight uncensored & multilingual adaptation and minimal false refusals
       - Optimized NVFP4 Uncensored TP=2: lower memory footprint (~72 GiB/node at 3M), supports up to 4M ultra-long context and 16-way concurrency with built-in uncensored & multilingual light adapter and hardware video acceleration
       - Native multimodal understanding, thinking reasoning, tool calling, OpenAI-compatible API, Pi Agent config, and /metrics token statistics
     keywords: Qwen4,BF16,NVFP4,Uncensored,TP2,TMR,DFlash2,3M,4M,AGX Thor,AI Pod,Multimodal,LLM

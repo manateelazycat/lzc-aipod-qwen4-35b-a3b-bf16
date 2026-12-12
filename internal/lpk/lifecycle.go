@@ -250,7 +250,15 @@ func (s *Server) fetchProcessStatus(ctx context.Context, serialNumber, userID st
 }
 
 func (s *Server) fetchServiceResources(ctx context.Context, serialNumber, userID string) (HostServiceResourceUsage, error) {
-	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serialNumber)+"/services/"+url.PathEscape(config.DefaultServiceName)+"/resources"), nil, userID)
+	return s.fetchServiceResourcesForService(ctx, serialNumber, config.DefaultServiceName, userID)
+}
+
+func (s *Server) fetchServiceResourcesForService(ctx context.Context, serialNumber, serviceID, userID string) (HostServiceResourceUsage, error) {
+	serviceID = strings.TrimSpace(serviceID)
+	if serviceID == "" {
+		serviceID = config.DefaultServiceName
+	}
+	resp, err := s.doJSON(ctx, http.MethodGet, s.hostPath("/devices/"+url.PathEscape(serialNumber)+"/services/"+url.PathEscape(serviceID)+"/resources"), nil, userID)
 	if err != nil {
 		return HostServiceResourceUsage{}, err
 	}
@@ -263,6 +271,186 @@ func (s *Server) fetchServiceResources(ctx context.Context, serialNumber, userID
 		return HostServiceResourceUsage{}, err
 	}
 	return usage, nil
+}
+
+func (s *Server) estimatedNodeDiskUsage(target, variant string) (diskBytes, reclaimBytes, modelBytes int64) {
+	if s.manifests == nil {
+		return 0, 0, 0
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		target = config.TargetThor
+	}
+	variant = strings.TrimSpace(variant)
+	if variant == "" {
+		variant = config.DefaultModelVariant
+	}
+	modelBytes = s.manifests.ModelBytesForTargetAndVariant(target, variant)
+	var imageBytes int64
+	if rt, ok := s.manifests.RuntimeTargetForTargetAndVariant(target, variant); ok {
+		imageBytes = max(rt.UnpackedSize, rt.Size)
+	}
+	return modelBytes + imageBytes, imageBytes, modelBytes
+}
+
+func hostDeviceMemoryUsed(resources HostDeviceResources) uint64 {
+	used := resources.MemoryUsedBytes
+	if resources.VRAMUsedBytes > used {
+		used = resources.VRAMUsedBytes
+	}
+	if used <= 0 {
+		return 0
+	}
+	return uint64(used)
+}
+
+func shouldUseUnifiedMemory(serviceUsage, deviceUsage uint64) bool {
+	if deviceUsage == 0 {
+		return false
+	}
+	if serviceUsage == 0 {
+		return true
+	}
+	return deviceUsage > serviceUsage*2
+}
+
+// enrichDeploymentRecords refreshes per-node disk and memory usage for TP=2
+// records, always taking the largest single-node value rather than summing
+// across both Thor devices.
+func (s *Server) enrichDeploymentRecords(ctx context.Context, records []DeploymentRecord, userID string) {
+	if len(records) == 0 {
+		return
+	}
+	enrichCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	serviceResources := make(map[string]HostServiceResourceUsage)
+	serviceResourceFailed := make(map[string]bool)
+	processStatuses := make(map[string]HostProcessStatus)
+	processStatusFailed := make(map[string]bool)
+	deviceResources := make(map[string]HostDeviceResources)
+	deviceResourceFailed := make(map[string]bool)
+
+	for index := range records {
+		record := &records[index]
+		fallbackDisk, fallbackReclaim, modelBytes := s.estimatedNodeDiskUsage(record.RuntimeProfile, record.ModelVariant)
+		if isRecordActive(record.Status) {
+			if record.DiskUsageBytes <= 0 && fallbackDisk > 0 {
+				record.DiskUsageBytes = fallbackDisk
+				record.ReclaimableBytes = fallbackReclaim
+				record.DiskUsageEstimated = true
+			}
+			continue
+		}
+
+		serials := recordSerials(*record)
+		if len(serials) == 0 {
+			if record.DiskUsageBytes <= 0 && fallbackDisk > 0 {
+				record.DiskUsageBytes = fallbackDisk
+				record.ReclaimableBytes = fallbackReclaim
+				record.DiskUsageEstimated = true
+			}
+			continue
+		}
+
+		var (
+			maxDisk        int64
+			maxReclaim     int64
+			diskEstimated  bool
+			maxMemoryUsage uint64
+			memoryKnown    bool
+		)
+		for rank, serial := range serials {
+			serviceID := serviceIDForRank(rank)
+			resKey := serial + "|" + serviceID
+			usage, usageFound := serviceResources[resKey]
+			if !usageFound && !serviceResourceFailed[resKey] {
+				fetched, err := s.fetchServiceResourcesForService(enrichCtx, serial, serviceID, userID)
+				if err != nil {
+					serviceResourceFailed[resKey] = true
+				} else {
+					serviceResources[resKey] = fetched
+					usage = fetched
+					usageFound = true
+				}
+			}
+
+			nodeDisk, nodeReclaim := fallbackDisk, fallbackReclaim
+			nodeEstimated := true
+			if usageFound && usage.DiskUsageBytes > 0 {
+				nodeDisk = usage.DiskUsageBytes
+				nodeReclaim = usage.ReclaimableBytes
+				nodeEstimated = usage.Estimated
+				if !usage.IncludesBindMounts && modelBytes > 0 {
+					nodeDisk += modelBytes
+					nodeEstimated = true
+				}
+			}
+			if nodeDisk > maxDisk {
+				maxDisk = nodeDisk
+			}
+			if nodeReclaim > maxReclaim {
+				maxReclaim = nodeReclaim
+			}
+			diskEstimated = diskEstimated || nodeEstimated
+
+			if record.Status != "succeeded" {
+				continue
+			}
+
+			status, statusFound := processStatuses[serial]
+			if !statusFound && !processStatusFailed[serial] {
+				fetched, err := s.fetchProcessStatus(enrichCtx, serial, userID)
+				if err != nil {
+					processStatusFailed[serial] = true
+				} else {
+					processStatuses[serial] = fetched
+					status = fetched
+					statusFound = true
+				}
+			}
+			var usageBytes uint64
+			if statusFound {
+				if svc, ok := status.Services[serviceID]; ok {
+					usageBytes = svc.MemoryUsage
+					memoryKnown = true
+				}
+			}
+
+			resources, resourcesFound := deviceResources[serial]
+			if !resourcesFound && !deviceResourceFailed[serial] {
+				fetched, err := s.fetchDeviceResources(enrichCtx, serial, userID)
+				if err != nil {
+					deviceResourceFailed[serial] = true
+				} else {
+					deviceResources[serial] = fetched
+					resources = fetched
+					resourcesFound = true
+				}
+			}
+			if resourcesFound {
+				unifiedUsage := hostDeviceMemoryUsed(resources)
+				if unifiedUsage > 0 {
+					memoryKnown = true
+				}
+				if shouldUseUnifiedMemory(usageBytes, unifiedUsage) {
+					usageBytes = unifiedUsage
+				}
+			}
+			if usageBytes > maxMemoryUsage {
+				maxMemoryUsage = usageBytes
+			}
+		}
+
+		record.DiskUsageBytes = maxDisk
+		record.ReclaimableBytes = maxReclaim
+		record.DiskUsageEstimated = diskEstimated
+		if record.Status == "stopped" {
+			record.MemoryUsageBytes = 0
+		} else if record.Status == "succeeded" && memoryKnown {
+			record.MemoryUsageBytes = maxMemoryUsage
+		}
+	}
 }
 
 func (s *Server) deviceRuntimeImageReady(ctx context.Context, serial, userID string, rt RuntimeTargetManifest) (ready bool, matchedID string, err error) {
@@ -651,10 +839,18 @@ func (s *Server) loadRuntimeImage(ctx context.Context, serial, userID string, rt
 }
 
 func (s *Server) restoreWarmCache(ctx context.Context, serial, userID string, cache RuntimeCacheEntry) error {
+	return s.restoreWarmCacheForService(ctx, serial, userID, config.DefaultServiceName, cache)
+}
+
+func (s *Server) restoreWarmCacheForService(ctx context.Context, serial, userID, serviceID string, cache RuntimeCacheEntry) error {
+	serviceID = strings.TrimSpace(serviceID)
+	if serviceID == "" {
+		serviceID = config.DefaultServiceName
+	}
 	var resp CacheRestoreResponse
 	err := s.postHostJSONWithClient(ctx, s.deploymentClient, "/devices/"+url.PathEscape(serial)+"/cache/restore", CacheRestoreRequest{
 		StoragePath:        strings.Trim(config.NetworkDriveDisplay, "/"),
-		ServiceID:          config.DefaultServiceName,
+		ServiceID:          serviceID,
 		Name:               cache.Name,
 		Size:               cache.Size,
 		SHA256:             strings.ToLower(cache.SHA256),
@@ -668,6 +864,16 @@ func (s *Server) restoreWarmCache(ctx context.Context, serial, userID string, ca
 		return errors.New("主项目未确认预热缓存已恢复")
 	}
 	return nil
+}
+
+func (s *Server) hostSupportsCacheRestore(ctx context.Context, userID string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	caps, err := s.fetchHostCapabilities(probeCtx, userID)
+	if err != nil {
+		return false
+	}
+	return caps.Capabilities["cacheRestore"]
 }
 
 func (s *Server) prepareTargetArtifacts(ctx context.Context, record DeploymentRecord, target string, settings deploymentSettings) (string, string, error) {
@@ -685,9 +891,15 @@ func (s *Server) prepareTargetArtifacts(ctx context.Context, record DeploymentRe
 		return "", "", fmt.Errorf("检查设备运行镜像失败: %w", err)
 	}
 
-	matchedCache, cacheFile, err := s.manifests.MatchingWarmCache(target, settings.ModelProvider, rt, settings.ContextLength)
-	if err != nil {
-		return "", "", err
+	var (
+		matchedCache *RuntimeCacheEntry
+		cacheFile    *ArtifactFile
+	)
+	if s.hostSupportsCacheRestore(ctx, record.UserID) {
+		matchedCache, cacheFile, err = s.manifests.MatchingWarmCache(target, settings.ModelProvider, rt, settings.ContextLength, settings.Concurrency)
+		if err != nil {
+			return "", "", err
+		}
 	}
 	cacheDir := BuildCacheDirectoryName(target, rt, matchedCache, settings)
 
@@ -898,9 +1110,15 @@ func (s *Server) preparePairArtifacts(ctx context.Context, record DeploymentReco
 		return nil, "", err
 	}
 
-	matchedCache, cacheFile, err := s.manifests.MatchingWarmCache(target, settings.ModelProvider, rt, settings.ContextLength)
-	if err != nil {
-		return nil, "", err
+	var (
+		matchedCache *RuntimeCacheEntry
+		cacheFile    *ArtifactFile
+	)
+	if s.hostSupportsCacheRestore(ctx, record.UserID) {
+		matchedCache, cacheFile, err = s.manifests.MatchingWarmCache(target, settings.ModelProvider, rt, settings.ContextLength, settings.Concurrency)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	cacheDir := BuildCacheDirectoryName(target, rt, matchedCache, settings)
 
@@ -1093,14 +1311,14 @@ func (s *Server) preparePairArtifacts(ctx context.Context, record DeploymentReco
 	}
 
 	if matchedCache != nil {
-		for _, dev := range devices {
+		for rank, dev := range devices {
 			s.updateRecord(record.ID, func(rec *DeploymentRecord) {
 				rec.Stage = "restoring_cache"
 				rec.Message = fmt.Sprintf("在 %s 恢复匹配 profile 的预热编译缓存", dev.NameOrSerial())
 				rec.Progress = progressCacheRestoreStart
 				rec.PhaseProgress = 0
 			})
-			if err := s.restoreWarmCache(ctx, dev.SerialNumber, record.UserID, *matchedCache); err != nil {
+			if err := s.restoreWarmCacheForService(ctx, dev.SerialNumber, record.UserID, serviceIDForRank(rank), *matchedCache); err != nil {
 				return nil, "", fmt.Errorf("在 %s 恢复预热缓存失败: %w", dev.NameOrSerial(), err)
 			}
 		}

@@ -133,6 +133,14 @@ func TestTP2OverlayAssetsAndExtraction(t *testing.T) {
 		t.Skip("python3 not available in test environment")
 	}
 
+	embeddedSC, err := overlayassets.Files.ReadFile("sitecustomize_bf16_tp2.py")
+	if err != nil {
+		t.Fatalf("read embedded sitecustomize_bf16_tp2.py: %v", err)
+	}
+	embeddedGuard, err := overlayassets.Files.ReadFile("qwen4_think_guard.py")
+	if err != nil {
+		t.Fatalf("read embedded qwen4_think_guard.py: %v", err)
+	}
 	embeddedPy, err := overlayassets.Files.ReadFile("tmr_ar.py")
 	if err != nil {
 		t.Fatalf("read embedded tmr_ar.py: %v", err)
@@ -185,6 +193,8 @@ func TestTP2OverlayAssetsAndExtraction(t *testing.T) {
 	}
 
 	for name, want := range map[string][]byte{
+		"sitecustomize.py":      embeddedSC,
+		"qwen4_think_guard.py":  embeddedGuard,
 		"tmr_ar.py":             embeddedPy,
 		"tmr_bf16_allreduce.so": embeddedSO,
 	} {
@@ -247,12 +257,21 @@ func TestTP2NVFP4UncensoredComposeAndOverlayExtraction(t *testing.T) {
 		`QWEN4_TMR_ROCE_AR_MAX_BYTES: "67108864"`,
 		`QWEN4_THOR_DUAL_VERIFY: "1"`,
 		`QWEN4_THOR_ATTN_EDIT_BASIS_PATH: "/models/adapter/qwen4-thor-attn-uc-basis.safetensors"`,
+		`QWEN4_THOR_ATTN_EDIT_ALPHA: "1.42"`,
+		`QWEN4_THOR_ATTN_EDIT_TAPER: "0.18"`,
+		`QWEN4_THOR_DENSE_PRECISION_MODE: "fp8_no_gdn_in"`,
 		`QWEN4_THOR_LMHEAD_LORA_PATH: "/models/adapter/qwen4-thor-lmhead-multilingual.safetensors"`,
-		`--limit-mm-data-per-request`,
+		`SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH: "0"`,
+		`SGLANG_OPT_DFLASH_COMMIT_METADATA: "0"`,
+		`SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY: "0"`,
+		`TRTLLM_ENABLE_PDL: "0"`,
 	} {
 		if !strings.Contains(cs, want) {
 			t.Fatalf("nvfp4-uncensored compose missing %q:\n%s", want, cs)
 		}
+	}
+	if strings.Contains(cs, `--limit-mm-data-per-request`) {
+		t.Fatalf("nvfp4-uncensored compose must not cap multimodal images with --limit-mm-data-per-request:\n%s", cs)
 	}
 	if strings.Contains(cs, `hot131k.json`) {
 		t.Fatalf("nvfp4-uncensored compose must not reference BF16 hot131k.json:\n%s", cs)
@@ -277,6 +296,10 @@ func TestTP2NVFP4UncensoredComposeAndOverlayExtraction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded sitecustomize_nvfp4_tp2.py: %v", err)
 	}
+	embeddedGuard, err := overlayassets.Files.ReadFile("qwen4_think_guard.py")
+	if err != nil {
+		t.Fatalf("read embedded qwen4_think_guard.py: %v", err)
+	}
 	embeddedPy, err := overlayassets.Files.ReadFile("tmr_ar.py")
 	if err != nil {
 		t.Fatalf("read embedded tmr_ar.py: %v", err)
@@ -287,6 +310,7 @@ func TestTP2NVFP4UncensoredComposeAndOverlayExtraction(t *testing.T) {
 	}
 	for name, want := range map[string][]byte{
 		"sitecustomize.py":      embeddedSC,
+		"qwen4_think_guard.py":  embeddedGuard,
 		"tmr_ar.py":             embeddedPy,
 		"tmr_bf16_allreduce.so": embeddedSO,
 	} {
@@ -607,5 +631,67 @@ class _DflashDraftSampler:
 	pyFindersCmd.Env = append(os.Environ(), "QWEN4_BF16_OVERLAY_DIR="+outDir)
 	if out, err := pyFindersCmd.CombinedOutput(); err != nil {
 		t.Fatalf("sitecustomize_nvfp4_tp2.py MetaPathFinder chaining test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTP2BF16UncensoredComposeAndOverlayExtraction(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available in test environment")
+	}
+	m, err := LoadManifests()
+	if err != nil {
+		t.Fatalf("LoadManifests: %v", err)
+	}
+	rt, ok := m.RuntimeTargetForTargetAndVariant(config.TargetThor, config.VariantBF16Uncensored)
+	if !ok {
+		t.Fatalf("missing runtime target for %s", config.VariantBF16Uncensored)
+	}
+	groups := m.GroupsForTargetAndVariant(config.TargetThor, config.VariantBF16Uncensored)
+	settings := deploymentSettings{
+		ContextLength: config.BF16MaxContextLength,
+		Concurrency:   config.MaxConcurrency,
+		ModelProvider: "modelscope",
+		ModelVariant:  config.VariantBF16Uncensored,
+	}
+	budget := ComputeMemoryBudgetForVariant(config.TargetThor, 122<<30, settings.ContextLength, settings.ModelVariant, m)
+	tmrNet := opticalNetwork{Interfaces: [2]string{"mgbe0_0", "mgbe0_0"}, Master: "10.240.200.1", Rails: 4, TMRReady: true}
+
+	composeBytes, err := BuildTP2InferenceCompose(0, tmrNet, config.TargetThor, rt, groups, "/ssd/models/qwen4-tp2", "cache-bf16", settings, budget)
+	if err != nil {
+		t.Fatalf("BuildTP2InferenceCompose(bf16-uncensored) failed: %v", err)
+	}
+	cs := string(composeBytes)
+	for _, want := range []string{
+		`image: local/qwen4-35b-a3b-bf16-thor:0.1.3`,
+		`"--model-path","/model"`,
+		`"--speculative-draft-model-path","/dflash2"`,
+		`"/ssd/models/qwen4-tp2/model:/model:ro"`,
+		`"/ssd/models/qwen4-tp2/draft:/dflash2:ro"`,
+		`"/ssd/models/qwen4-tp2/adapter:/models/adapter:ro"`,
+		`PYTHONPATH: "/opt/qwen4-bf16/overlay"`,
+		`QWEN4_BF16_OVERLAY_DIR: "/opt/qwen4-bf16/overlay"`,
+		`QWEN4_THOR_DFLASH_HOT_VOCAB: "/opt/qwen4-bf16/hot131k.json"`,
+		`QWEN4_THOR_UC_MODE: "static"`,
+		`QWEN4_THOR_ATTN_EDIT_BASIS_PATH: "/models/adapter/qwen4-thor-attn-uc-basis.safetensors"`,
+		`QWEN4_THOR_ATTN_EDIT_ALPHA: "1.42"`,
+		`QWEN4_THOR_ATTN_EDIT_TAPER: "0.18"`,
+		`QWEN4_THOR_LMHEAD_LORA_PATH: "/models/adapter/qwen4-thor-lmhead-multilingual.safetensors"`,
+		`QWEN4_THOR_NVFP4_DENSE: "0"`,
+		`SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH: "0"`,
+		`TRTLLM_ENABLE_PDL: "0"`,
+	} {
+		if !strings.Contains(cs, want) {
+			t.Fatalf("bf16-uncensored compose missing %q:\n%s", want, cs)
+		}
+	}
+	if strings.Contains(cs, `--limit-mm-data-per-request`) {
+		t.Fatalf("bf16-uncensored compose must not include --limit-mm-data-per-request:\n%s", cs)
+	}
+	ep := extractTP2Entrypoint(t, cs)
+	if strings.Contains(ep[2], "$") {
+		t.Fatalf("bf16-uncensored overlay loader must not contain '$'")
+	}
+	if len(ep[2]) >= 120*1024 {
+		t.Fatalf("bf16-uncensored overlay loader script too large: %d bytes", len(ep[2]))
 	}
 }

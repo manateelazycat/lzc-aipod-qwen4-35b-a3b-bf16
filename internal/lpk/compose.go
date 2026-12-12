@@ -29,7 +29,7 @@ func BuildCacheDirectoryName(target string, rt RuntimeTargetManifest, matchedCac
 	} else if len(rt.SHA256) >= 12 {
 		idPrefix = strings.ToLower(rt.SHA256[:12])
 	}
-	if v := strings.ToLower(strings.TrimSpace(settings.ModelVariant)); v != "" && v != config.DefaultModelVariant {
+	if v := strings.ToLower(strings.TrimSpace(settings.ModelVariant)); v != "" && v != config.DefaultModelVariant && v != config.VariantBF16Uncensored {
 		return fmt.Sprintf("cold-%s-%s-%s-%d-%d", target, v, idPrefix, settings.ContextLength, settings.Concurrency)
 	}
 	return fmt.Sprintf("cold-%s-%s-%d-%d", target, idPrefix, settings.ContextLength, settings.Concurrency)
@@ -150,14 +150,21 @@ func BuildInferenceCompose(target string, rt RuntimeTargetManifest, groups []Mod
 		out.WriteString("      TRITON_PTXAS_PATH: /usr/local/cuda/bin/ptxas\n")
 		out.WriteString("      TRITON_PTXAS_BLACKWELL_PATH: /usr/local/cuda/bin/ptxas\n")
 	}
-	if len(lp.ExtraEnv) > 0 {
-		keys := make([]string, 0, len(lp.ExtraEnv))
-		for k := range lp.ExtraEnv {
+	extraEnv := make(map[string]string, len(lp.ExtraEnv)+8)
+	if target == config.TargetThor && engine == config.EngineSGLang {
+		applyThorSGLangSafeEnvDefaults(extraEnv)
+	}
+	for k, v := range lp.ExtraEnv {
+		extraEnv[k] = v
+	}
+	if len(extraEnv) > 0 {
+		keys := make([]string, 0, len(extraEnv))
+		for k := range extraEnv {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			fmt.Fprintf(&out, "      %s: %q\n", k, lp.ExtraEnv[k])
+			fmt.Fprintf(&out, "      %s: %q\n", k, extraEnv[k])
 		}
 	}
 
@@ -308,8 +315,10 @@ func BuildTP2InferenceCompose(rank int, network opticalNetwork, target string, r
 		"NCCL_MIN_NCHANNELS":              "1",
 		"NCCL_DEBUG":                      "WARN",
 		"TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
-		"SGLANG_HEALTH_CHECK_TIMEOUT":        "10",
-		"SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH": "0",
+		"SGLANG_HEALTH_CHECK_TIMEOUT":     "10",
+	}
+	if target == config.TargetThor {
+		applyThorSGLangSafeEnvDefaults(env)
 	}
 	if isNVFP4 {
 		env["PYTHONPATH"] = "/opt/qwen4-tp2/overlay"
@@ -586,8 +595,27 @@ func encodeOverlayFileSpecAs(srcName, dstName, mode string) (string, error) {
 	return fmt.Sprintf("(%q,%s,%q,%q)", dstName, mode, hex.EncodeToString(sum[:]), base64.StdEncoding.EncodeToString(buf.Bytes())), nil
 }
 
+func applyThorSGLangSafeEnvDefaults(env map[string]string) {
+	for _, k := range []string{
+		"SGLANG_OPT_DFLASH_AUX_GRAPH",
+		"SGLANG_OPT_DFLASH_AUX_OVERLAP",
+		"SGLANG_OPT_DFLASH_COMMIT_METADATA",
+		"SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
+		"SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
+		"SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR",
+		"SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN",
+		"TRTLLM_ENABLE_PDL",
+	} {
+		env[k] = "0"
+	}
+}
+
 func buildTP2OverlayEntrypoint(args []string) ([]string, error) {
 	scSpec, err := encodeOverlayFileSpecAs("sitecustomize_bf16_tp2.py", "sitecustomize.py", "0o644")
+	if err != nil {
+		return nil, err
+	}
+	guardSpec, err := encodeOverlayFileSpec("qwen4_think_guard.py", "0o644")
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +627,7 @@ func buildTP2OverlayEntrypoint(args []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildOverlayLoaderEntrypoint("/opt/qwen4-bf16/overlay", []string{scSpec, pySpec, soSpec}, args)
+	return buildOverlayLoaderEntrypoint("/opt/qwen4-bf16/overlay", []string{scSpec, guardSpec, pySpec, soSpec}, args)
 }
 
 func buildTP2NVFP4OverlayEntrypoint(args []string) ([]string, error) {
@@ -607,6 +635,10 @@ func buildTP2NVFP4OverlayEntrypoint(args []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	guardSpec, err := encodeOverlayFileSpec("qwen4_think_guard.py", "0o644")
+	if err != nil {
+		return nil, err
+	}
 	pySpec, err := encodeOverlayFileSpec("tmr_ar.py", "0o644")
 	if err != nil {
 		return nil, err
@@ -615,7 +647,7 @@ func buildTP2NVFP4OverlayEntrypoint(args []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildOverlayLoaderEntrypoint("/opt/qwen4-tp2/overlay", []string{scSpec, pySpec, soSpec}, args)
+	return buildOverlayLoaderEntrypoint("/opt/qwen4-tp2/overlay", []string{scSpec, guardSpec, pySpec, soSpec}, args)
 }
 
 func buildOverlayLoaderEntrypoint(defaultDir string, specs []string, args []string) ([]string, error) {

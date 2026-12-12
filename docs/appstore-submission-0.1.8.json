@@ -1,0 +1,85 @@
+{
+  "package": "cloud.lazycat.aipod.qwen4-35b-a3b-bf16",
+  "version": "0.1.8",
+  "submitted": true,
+  "appId": 7334,
+  "screenshots": [
+    {
+      "file": "pc-1.png",
+      "mode": "pc",
+      "size": 18213,
+      "sha256": "436aab22c940a5ea67c53566755540bb8ee22d572f03dbc59c047cbb3a4b19b4",
+      "url": "/public/0aff1415-2d6a-4870-8ac1-b0f8672ed487.png"
+    },
+    {
+      "file": "pc-2.png",
+      "mode": "pc",
+      "size": 610305,
+      "sha256": "55ee78917f196571116b259b5aac9e053f04dfbee2b28f62012c3590e247cdde",
+      "url": "/public/5f7bf37a-eac7-49a0-841e-70ccee0f5c8b.png"
+    },
+    {
+      "file": "pc-3.png",
+      "mode": "pc",
+      "size": 602697,
+      "sha256": "9d8372767cf81fd03adf04db97d473e9ae52569ba2839c13a7ed88921751535b",
+      "url": "/public/3610b4fc-4efd-4cc4-a613-d0b7621e1d81.png"
+    },
+    {
+      "file": "mobile-1.png",
+      "mode": "mobile",
+      "size": 20023,
+      "sha256": "7959d41d42c7a5806a1f642797f7441794064e8865c5c06504d8fd41956de5d8",
+      "url": "/public/dea383c4-4fec-4cb1-a420-eaf33dc97537.png"
+    },
+    {
+      "file": "mobile-2.png",
+      "mode": "mobile",
+      "size": 603963,
+      "sha256": "d51a46470ced086ab6ebbc7d69ed994394545101d187f48ff76cf72745a68331",
+      "url": "/public/7a80d499-2f6d-46ce-af42-539eb02195f7.png"
+    },
+    {
+      "file": "mobile-3.png",
+      "mode": "mobile",
+      "size": 625706,
+      "sha256": "1ee6c24f7a2c344823895e7600e834f651b649b4224b4cbffcfa27f6658ab668",
+      "url": "/public/bc66f372-8338-4f36-bc22-b33919545df9.png"
+    }
+  ],
+  "upload": {
+    "fileName": "cloud.lazycat.aipod.qwen4-35b-a3b-bf16-v0.1.8.lpk",
+    "iconPath": "appstore/lpks/review/d30a1129-6b83-4774-b300-7b9f34f1af7d_icon.png",
+    "imageSize": 0,
+    "locales": {
+      "en": {
+        "name": "Qwen 4 35B A3B TP2",
+        "description": "Qwen4-35B-A3B dual-Thor TP=2 multimodal MoE LLM with selectable full-precision BF16, BF16 Uncensored (up to 3M), or optimized NVFP4 Uncensored variant (up to 4M context, 100GbE TMR + DFlash2)"
+      },
+      "zh": {
+        "name": "Qwen 4 35B A3B TP2",
+        "description": "Qwen4-35B-A3B 双机 TP=2 多模态大模型，支持部署时选择满血 BF16、满血 BF16 未审查版（最高 3M）或优化后的 NVFP4 未审查版（最高 4M 上下文，100GbE TMR + DFlash2，AGX Thor SM110 深度优化）"
+      }
+    },
+    "lpkSize": 3396608,
+    "minOsVersion": "",
+    "name": "Qwen 4 35B A3B TP2",
+    "package": "cloud.lazycat.aipod.qwen4-35b-a3b-bf16",
+    "sha256": "9b257603fd84ffb965ff7bd30f24d8b6fe43628f61db50ebb92579ee671d0499",
+    "supportMobile": true,
+    "supportPC": true,
+    "unsupportedPlatforms": [],
+    "url": "b4141cc8-9d38-494f-9413-e9c84f917f9b.lpk",
+    "version": "0.1.8"
+  },
+  "lpkSha256": "9b257603fd84ffb965ff7bd30f24d8b6fe43628f61db50ebb92579ee671d0499",
+  "lpkBytes": 3396608,
+  "reviewId": 25251,
+  "submittedAt": "2026-12-12T04:47:12.946Z",
+  "serverReadbackVerified": true,
+  "reviewStatus": 0,
+  "changelogs": {
+    "zh": "升级 Qwen 4 35B A3B TP2 v0.1.8：\n- 新增「满血 BF16 未审查版」（最高 3M 上下文）与「NVFP4 未审查版」（最高 4M 上下文、支持视频输入）双机部署选项。\n- 修复思考与工具调用偶发死循环及长时推理卡顿问题，提升双机部署与连续运行稳定性。\n- 取消单次请求 4 张图片的数量限制，并优化首次部署启动速度。",
+    "en": "Release Qwen 4 35B A3B TP2 v0.1.8:\n- Add selectable BF16 Uncensored (up to 3M context) and NVFP4 Uncensored (up to 4M context with video input) dual-node variants.\n- Fix occasional thinking/tool-calling loops and long-run stalls for more reliable dual-node deployment and inference.\n- Remove the 4-image per-request limit and speed up first-time startup."
+  }
+}

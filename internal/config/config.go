@@ -2,7 +2,7 @@ package config
 
 const (
 	PackageID            = "cloud.lazycat.aipod.qwen4-35b-a3b-bf16"
-	Version              = "0.1.7"
+	Version              = "0.1.8"
 	RuntimeVersion       = "0.1.3"
 	PublicServiceName    = "Qwen 4 35B A3B TP2"
 	PublicModelID        = "qwen4-35b-a3b-bf16"
@@ -37,6 +37,7 @@ const (
 	DefaultModelProvider = "modelscope"
 
 	VariantBF16            = "bf16"
+	VariantBF16Uncensored  = "bf16-uncensored"
 	VariantNVFP4Uncensored = "nvfp4-uncensored"
 	DefaultModelVariant    = VariantBF16
 
@@ -52,5 +53,5 @@ const (
 type DeploymentMode string
 
 func (m DeploymentMode) Valid() bool {
-	return m == "" || m == ModeFixed || m == ModeCustom || string(m) == VariantBF16 || string(m) == VariantNVFP4Uncensored
+	return m == "" || m == ModeFixed || m == ModeCustom || string(m) == VariantBF16 || string(m) == VariantBF16Uncensored || string(m) == VariantNVFP4Uncensored
 }

@@ -152,7 +152,7 @@ def stage_verify_device_artifacts() -> dict[str, Any]:
         if not g.get("files"):
             missing.append(f"models.json:{g['id']} files empty")
     targets = runtimes.get("targets", {})
-    required_targets = ["thor", "thor-nvfp4-uncensored"]
+    required_targets = ["thor", "thor-bf16-uncensored", "thor-nvfp4-uncensored"]
     for target in dict.fromkeys([*required_targets, *targets.keys()]):
         rt = targets.get(target, {})
         if not rt.get("sha256") or not rt.get("imageId"):

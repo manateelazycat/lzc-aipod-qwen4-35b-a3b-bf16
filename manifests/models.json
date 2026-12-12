@@ -795,7 +795,8 @@
         }
       ],
       "variants": [
-        "bf16"
+        "bf16",
+        "bf16-uncensored"
       ]
     },
     {
@@ -1013,6 +1014,7 @@
         "thor"
       ],
       "variants": [
+        "bf16-uncensored",
         "nvfp4-uncensored"
       ],
       "role": "adapter",

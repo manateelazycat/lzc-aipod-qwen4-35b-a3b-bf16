@@ -1,12 +1,4 @@
-0.1.7
-1. Add the optimized NVFP4 Uncensored dual-Thor TP=2 variant selectable alongside full-precision BF16 in deployment parameters.
-2. Support up to 4M context and 16-way concurrency on NVFP4 Uncensored TP=2 with lower memory usage, faster prefill/concurrent throughput, and hardware video acceleration.
-3. Improve dual-node startup reliability with automatic recovery across transient host service restarts.
-
-0.1.6
-1. Tighten `tmr_bf16_allreduce` GPU fault-flag memory ordering and bounds checks alongside `tmr_ar.py` rail affinity to eliminate TMR fault hangs.
-2. Harden TP=2 Compose network teardown and restart bounds for clean peer convergence.
-
-0.1.5
-1. Fix TP=2 container false-healthy status by probing `/health_generate` alongside `/v1/models` to verify live inference scheduler health.
-2. Fix silent GPU hangs on TMR fault by injecting updated `tmr_bf16_allreduce.so` (`ctrl[C_ERROR]` sub-ms abort) and `tmr_ar.py` fault watchdog for automatic process recovery.
+Release Qwen 4 35B A3B TP2 v0.1.8:
+- Add selectable BF16 Uncensored (up to 3M context) and NVFP4 Uncensored (up to 4M context with video input) dual-node variants.
+- Fix occasional thinking/tool-calling loops and long-run stalls for more reliable dual-node deployment and inference.
+- Remove the 4-image per-request limit and speed up first-time startup.

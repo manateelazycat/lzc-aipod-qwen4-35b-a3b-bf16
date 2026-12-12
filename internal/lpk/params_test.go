@@ -130,6 +130,17 @@ func TestParameterContractEnforcement(t *testing.T) {
 		}
 	}
 
+	sBFC, err := NormalizeDeployRequest(deployRequest{
+		Mode:       config.VariantBF16Uncensored,
+		Parameters: map[string]any{"modelVariant": " BF16-UNCENSORED "},
+	})
+	if err != nil || sBFC.ModelVariant != config.VariantBF16Uncensored {
+		t.Fatalf("expected modelVariant=%q, got %+v err=%v", config.VariantBF16Uncensored, sBFC, err)
+	}
+	clonedBFUC := cloneRecord(&DeploymentRecord{Mode: string(config.ModeFixed), ModelVariant: config.VariantBF16Uncensored})
+	if clonedBFUC.Mode != config.VariantBF16Uncensored {
+		t.Fatalf("expected cloned bf16-uncensored mode=%q, got %q", config.VariantBF16Uncensored, clonedBFUC.Mode)
+	}
 	sNV, err := NormalizeDeployRequest(deployRequest{
 		Mode:       string(config.ModeFixed),
 		Parameters: map[string]any{"modelVariant": " NVFP4-UNCENSORED "},
@@ -190,9 +201,13 @@ func TestParameterContractEnforcement(t *testing.T) {
 		return out
 	}
 	bf16Req := queryReq("modelVariant=" + config.VariantBF16 + "&concurrency=8")
+	bf16UCReq := queryReq("modelVariant=" + config.VariantBF16Uncensored + "&concurrency=8")
 	nvfp4Req := queryReq("modelVariant=" + config.VariantNVFP4Uncensored + "&concurrency=16")
-	if bf16Req["modelVariant"] != config.VariantBF16 || nvfp4Req["modelVariant"] != config.VariantNVFP4Uncensored {
-		t.Fatalf("unexpected modelVariant echo: bf16=%v nvfp4=%v", bf16Req["modelVariant"], nvfp4Req["modelVariant"])
+	if bf16Req["modelVariant"] != config.VariantBF16 || bf16UCReq["modelVariant"] != config.VariantBF16Uncensored || nvfp4Req["modelVariant"] != config.VariantNVFP4Uncensored {
+		t.Fatalf("unexpected modelVariant echo: bf16=%v bf16uc=%v nvfp4=%v", bf16Req["modelVariant"], bf16UCReq["modelVariant"], nvfp4Req["modelVariant"])
+	}
+	if bf16UCReq["requiredMemoryBytes"].(float64) != bf16Req["requiredMemoryBytes"].(float64) {
+		t.Fatalf("expected bf16-uncensored requiredMemoryBytes (%v) == bf16 (%v)", bf16UCReq["requiredMemoryBytes"], bf16Req["requiredMemoryBytes"])
 	}
 	if nvfp4Req["requiredMemoryBytes"].(float64) >= bf16Req["requiredMemoryBytes"].(float64) {
 		t.Fatalf("expected nvfp4 requiredMemoryBytes (%v) < bf16 (%v)", nvfp4Req["requiredMemoryBytes"], bf16Req["requiredMemoryBytes"])

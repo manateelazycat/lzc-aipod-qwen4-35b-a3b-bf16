@@ -68,8 +68,8 @@ func normalizeModelVariant(raw string) (string, error) {
 	if v == "" {
 		return config.DefaultModelVariant, nil
 	}
-	if v != config.VariantBF16 && v != config.VariantNVFP4Uncensored {
-		return "", fmt.Errorf("modelVariant 仅支持 %s 或 %s", config.VariantBF16, config.VariantNVFP4Uncensored)
+	if v != config.VariantBF16 && v != config.VariantBF16Uncensored && v != config.VariantNVFP4Uncensored {
+		return "", fmt.Errorf("modelVariant 仅支持 %s、%s 或 %s", config.VariantBF16, config.VariantBF16Uncensored, config.VariantNVFP4Uncensored)
 	}
 	return v, nil
 }
@@ -174,7 +174,7 @@ func ParseRequirementsParams(r *http.Request) (deploymentSettings, error) {
 func NormalizeDeployRequest(req deployRequest) (deploymentSettings, error) {
 	mode := config.DeploymentMode(strings.TrimSpace(req.Mode))
 	if !mode.Valid() {
-		return deploymentSettings{}, fmt.Errorf("mode 仅支持 %q、%q、%q 或 %q，不支持 %q", config.ModeFixed, config.ModeCustom, config.VariantBF16, config.VariantNVFP4Uncensored, req.Mode)
+		return deploymentSettings{}, fmt.Errorf("mode 仅支持 %q、%q、%q、%q 或 %q，不支持 %q", config.ModeFixed, config.ModeCustom, config.VariantBF16, config.VariantBF16Uncensored, config.VariantNVFP4Uncensored, req.Mode)
 	}
 
 	for key := range req.Parameters {
@@ -291,7 +291,7 @@ func NormalizeDeployRequest(req deployRequest) (deploymentSettings, error) {
 		selectedVariant = topVariant
 	}
 	modeVariant := ""
-	if string(mode) == config.VariantBF16 || string(mode) == config.VariantNVFP4Uncensored {
+	if string(mode) == config.VariantBF16 || string(mode) == config.VariantBF16Uncensored || string(mode) == config.VariantNVFP4Uncensored {
 		modeVariant = string(mode)
 	}
 	if selectedVariant != "" && modeVariant != "" && !strings.EqualFold(selectedVariant, modeVariant) {

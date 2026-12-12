@@ -370,9 +370,11 @@ type ProcessStopRequest struct {
 }
 
 type HostServiceResourceUsage struct {
-	DiskUsageBytes   int64 `json:"diskUsageBytes"`
-	ReclaimableBytes int64 `json:"reclaimableBytes"`
-	Estimated        bool  `json:"estimated"`
+	DiskUsageBytes     int64 `json:"diskUsageBytes"`
+	ReclaimableBytes   int64 `json:"reclaimableBytes"`
+	MountBytes         int64 `json:"mountBytes,omitempty"`
+	IncludesBindMounts bool  `json:"includesBindMounts,omitempty"`
+	Estimated          bool  `json:"estimated"`
 }
 
 type ServiceOwnershipRequest struct {

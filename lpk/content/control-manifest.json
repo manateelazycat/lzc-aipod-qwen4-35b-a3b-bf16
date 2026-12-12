@@ -2,10 +2,12 @@
   "schema": "model-host.control-manifest.v1",
   "status": "released",
   "package": "cloud.lazycat.aipod.qwen4-35b-a3b-bf16",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "bundled": true,
   "binaryName": "qwen4-bf16-lpk",
-  "binarySha256": "31898924e7cd05859e6ee5b3185e680172b14ca9958857270cbe7530441fd829",
-  "size": 3183847,
-  "sha256": "43ef99bf06fcbfe3361e629d6156c7c62220548bc54c9e1e7e2e03f2b0aa9544"
+  "binarySha256": "74fe2dd5d987a6b0fe2c0ac0824708959b25235334df492ffeca59353261fd6c",
+  "size": 3221596,
+  "sha256": "4e0634dd02f0f539f34fbc634230a216b63c3a5b0cfcbe3ed3590090432c6604",
+  "modelscopeUrl": "https://modelscope.cn/models/manateelazycat/Qwen4-35B-A3B-Runtime/resolve/7e67f7acb65b8c44a412ee0fb31fbc7fc974f29e/control/qwen4-bf16-lpk-amd64-control.tar.gz#sha256=4e0634dd02f0f539f34fbc634230a216b63c3a5b0cfcbe3ed3590090432c6604",
+  "huggingfaceUrl": "https://huggingface.co/manateelazycat/Qwen4-35B-A3B-Runtime/resolve/faba0bd5a9dcac49e76ab0aaedda508cca304412/control/qwen4-bf16-lpk-amd64-control.tar.gz#sha256=4e0634dd02f0f539f34fbc634230a216b63c3a5b0cfcbe3ed3590090432c6604"
 }

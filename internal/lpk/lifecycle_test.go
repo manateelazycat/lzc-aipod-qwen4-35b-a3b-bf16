@@ -1598,3 +1598,258 @@ func TestAsyncTP2DeployGenerationFenceTransient503AndRank1Crash(t *testing.T) {
 		})
 	}
 }
+
+func TestTP2WarmCacheRestoreRank0AndRank1ServiceIDs(t *testing.T) {
+	driveBase := t.TempDir()
+	t.Setenv("QWEN4_BF16_NETWORK_DRIVE_BASE", driveBase)
+
+	modelContent := []byte("fake-qwen4-bf16-weights")
+	modelSum := sha256Hex(modelContent)
+	cacheContent := []byte("fake-tp2-warm-cache-tar-gz")
+	cacheSum := sha256Hex(cacheContent)
+	rev := strings.Repeat("a", 40)
+	rtRev := strings.Repeat("b", 40)
+	cacheRev := strings.Repeat("f", 40)
+	thorSha := strings.Repeat("c", 64)
+	cacheFingerprint := strings.Repeat("e", 64)
+	thorImgID := "sha256:" + strings.Repeat("d", 64)
+
+	modelsManifest := fmt.Sprintf(`{
+  "schema": "model-host.runtime-model-manifest.v1",
+  "status": "locked",
+  "modelId": "qwen4-35b-a3b-bf16",
+  "models": [
+    {
+      "id": "thor-bf16",
+      "targets": ["thor"],
+      "role": "model",
+      "destination": "model",
+      "mountTarget": "/model",
+      "name": "Qwen4 35B A3B BF16",
+      "estimatedBytes": 113675729470,
+      "sources": {
+        "huggingface": {"repository": "Qwen/Qwen4-35B-A3B", "revision": %q},
+        "modelscope": {"repository": "Qwen/Qwen4-35B-A3B", "revision": %q}
+      },
+      "files": [
+        {"path": "model.safetensors", "size": %d, "sha256": %q}
+      ]
+    }
+  ]
+}`, rev, rev, len(modelContent), modelSum)
+
+	runtimesManifest := fmt.Sprintf(`{
+  "schema": "model-host.runtime-images.v1",
+  "status": "locked",
+  "targets": {
+    "thor": {
+      "target": "thor",
+      "displayName": "AGX Thor 128GB",
+      "image": "local/qwen4-35b-a3b-bf16-thor:0.1.3",
+      "imageId": %q,
+      "configImageId": %q,
+      "runtimeImageSha256": %q,
+      "name": "qwen4-35b-a3b-bf16-thor-0.1.3.tar.gz",
+      "size": 1024,
+      "unpackedSize": 4096,
+      "sha256": %q,
+      "launchProfile": {
+        "engine": "sglang",
+        "kvCacheDtype": "bfloat16",
+        "maxNumSeqs": 16,
+        "maxNumBatchedTokens": 8192
+      },
+      "sources": {
+        "huggingface": {"repository": "manateelazycat/Qwen4-35B-A3B-Runtime", "revision": %q, "path": "thor/qwen4-35b-a3b-bf16-thor-0.1.3.tar.gz"},
+        "modelscope": {"repository": "manateelazycat/Qwen4-35B-A3B-Runtime", "revision": %q, "path": "thor/qwen4-35b-a3b-bf16-thor-0.1.3.tar.gz"}
+      }
+    }
+  }
+}`, thorImgID, thorImgID, thorSha, thorSha, rtRev, rtRev)
+
+	cachesManifest := fmt.Sprintf(`{
+  "schema": "model-host.runtime-caches.v1",
+  "status": "released",
+  "caches": {
+    "thor-bf16-3145728": {
+      "target": "thor",
+      "name": "qwen4-35b-a3b-bf16-thor-tp2-cache-0.1.3.tar.gz",
+      "size": %d,
+      "sha256": %q,
+      "fingerprint": %q,
+      "runtimeImageSha256": %q,
+      "layoutVersion": 1,
+      "contextLength": 3145728,
+      "maxNumSeqs": 16,
+      "sources": {
+        "huggingface": {"repository": "manateelazycat/Qwen4-35B-A3B-Runtime", "revision": %q, "path": "thor/qwen4-35b-a3b-bf16-thor-tp2-cache-0.1.3.tar.gz"},
+        "modelscope": {"repository": "manateelazycat/Qwen4-35B-A3B-Runtime", "revision": %q, "path": "thor/qwen4-35b-a3b-bf16-thor-tp2-cache-0.1.3.tar.gz"}
+      }
+    }
+  }
+}`, len(cacheContent), cacheSum, cacheFingerprint, thorSha, cacheRev, cacheRev)
+
+	tmpManifestDir := t.TempDir()
+	modelsPath := filepath.Join(tmpManifestDir, "models.json")
+	runtimesPath := filepath.Join(tmpManifestDir, "runtimes.json")
+	cachesPath := filepath.Join(tmpManifestDir, "caches.json")
+	_ = os.WriteFile(modelsPath, []byte(modelsManifest), 0o600)
+	_ = os.WriteFile(runtimesPath, []byte(runtimesManifest), 0o600)
+	_ = os.WriteFile(cachesPath, []byte(cachesManifest), 0o600)
+	t.Setenv("QWEN4_BF16_MODELS_MANIFEST", modelsPath)
+	t.Setenv("QWEN4_BF16_RUNTIMES_MANIFEST", runtimesPath)
+	t.Setenv("QWEN4_BF16_CACHES_MANIFEST", cachesPath)
+
+	var (
+		mu              sync.Mutex
+		prepareRoles    []string
+		cacheRestoreSvc = map[string]string{}
+		deployedCompose = map[string]string{}
+		owned           = map[string]bool{}
+	)
+
+	mockHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		uid := strings.TrimSpace(r.Header.Get("X-HC-User-ID"))
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/capabilities":
+			writeJSON(w, http.StatusOK, HostCapabilities{
+				ProtocolVersion:    "1.0",
+				ArtifactDownloader: "aria2",
+				Capabilities: map[string]bool{
+					"artifactDownload":     true,
+					"selectiveProcessStop": true,
+					"cacheRestore":         true,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/devices":
+			writeJSON(w, http.StatusOK, []HostDevice{
+				{SerialNumber: "thor-1", Name: "Thor 1", Model: "NVIDIA Jetson AGX Thor", L4TVersion: "39.2.0", IP: "192.168.1.127", Online: true},
+				{SerialNumber: "thor-2", Name: "Thor 2", Model: "NVIDIA Jetson AGX Thor", L4TVersion: "39.2.0", IP: "192.168.1.141", Online: true},
+			})
+		case len(parts) == 5 && parts[2] == "devices" && parts[4] == "resources":
+			writeJSON(w, http.StatusOK, HostDeviceResources{
+				MemoryTotalBytes:     122 << 30,
+				MemoryAvailableBytes: 118 << 30,
+				VRAMTotalBytes:       122 << 30,
+				VRAMAvailableBytes:   118 << 30,
+				DiskAvailableBytes:   400 << 30,
+				DiskAvailableKnown:   true,
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "process" && parts[5] == "status":
+			writeJSON(w, http.StatusOK, HostProcessStatus{Services: map[string]HostServiceStatus{}})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "artifacts" && parts[5] == "status":
+			writeJSON(w, http.StatusOK, ArtifactStatus{
+				Root:  "/var/lib/lzc-ai-agent/models/qwen4-35b-a3b-bf16",
+				Ready: true,
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "images" && parts[5] == "status":
+			var req ImageStatusRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, ImageStatusResponse{Image: req.Image, ImageID: req.ImageID, Ready: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/artifacts/prepare":
+			var req ArtifactPrepareRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			for role := range req.Artifacts {
+				prepareRoles = append(prepareRoles, role)
+			}
+			writeJSON(w, http.StatusAccepted, ArtifactPrepareResponse{JobID: "job-cache-1", Status: "running", Progress: 10})
+		case r.Method == http.MethodGet && r.URL.Path == "/model-host/v1/artifacts/prepare/job-cache-1":
+			writeJSON(w, http.StatusOK, ArtifactPrepareResponse{JobID: "job-cache-1", Status: "succeeded", Progress: 100})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "cache" && parts[5] == "restore":
+			sn := parts[3]
+			var req CacheRestoreRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Fingerprint != cacheFingerprint {
+				t.Errorf("unexpected cache fingerprint on %s: %q", sn, req.Fingerprint)
+			}
+			cacheRestoreSvc[sn] = req.ServiceID
+			writeJSON(w, http.StatusOK, CacheRestoreResponse{Restored: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/model-host/v1/optical/prepare":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"serialNumbers": []string{"thor-1", "thor-2"},
+				"txId":          "tx-cache-test",
+				"transport":     "tmr",
+				"plans":         mockFourRailPlans(),
+			})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "ownership":
+			sn := parts[3]
+			var req ServiceOwnershipRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			owned[sn+"|"+uid+"|"+req.PackageID+"|"+req.ServiceID] = true
+			writeJSON(w, http.StatusOK, ServiceOwnershipResponse{Registered: true})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "deploy":
+			sn := parts[3]
+			var req DeployServiceRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !owned[sn+"|"+uid+"|"+req.OwnerPackageID+"|"+req.ServiceID] {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "ownership missing"})
+				return
+			}
+			deployedCompose[sn] = req.Compose
+			writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "progress":
+			writeJSON(w, http.StatusOK, HostServiceDeployStatus{ServiceID: r.URL.Query().Get("serviceId"), Stage: "health_check", Progress: 98})
+		case len(parts) == 6 && parts[2] == "devices" && parts[4] == "services" && parts[5] == "health":
+			writeJSON(w, http.StatusOK, HealthResponse{
+				Healthy:    true,
+				StatusCode: 200,
+				Body:       fmt.Sprintf(`{"data":[{"id":%q}]}`, config.PublicModelID),
+			})
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer mockHost.Close()
+
+	srv, err := NewServer(mockHost.URL, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	rec := doAPI(t, srv, http.MethodPost, "/api/v1/deployments", "u1", `{"serialNumbers":["thor-1","thor-2"],"parameters":{"contextLength":3145728,"concurrency":16,"modelProvider":"modelscope","modelVariant":"bf16"}}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 accepted, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var dep DeploymentRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &dep); err != nil {
+		t.Fatalf("decode dep: %v", err)
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		resp := doAPI(t, srv, http.MethodGet, "/api/v1/deployments/"+dep.ID, "u1", "")
+		_ = json.Unmarshal(resp.Body.Bytes(), &dep)
+		if dep.Status == "succeeded" || dep.Status == "failed" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if dep.Status != "succeeded" {
+		t.Fatalf("warm-cache deploy failed: status=%s stage=%s msg=%s err=%s", dep.Status, dep.Stage, dep.Message, dep.Error)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(prepareRoles) != 1 || prepareRoles[0] != "runtime-cache" {
+		t.Fatalf("expected /artifacts/prepare to request runtime-cache only, got %+v", prepareRoles)
+	}
+	if cacheRestoreSvc["thor-1"] != config.DefaultServiceName {
+		t.Fatalf("expected thor-1 cache restore serviceId=%q, got %q", config.DefaultServiceName, cacheRestoreSvc["thor-1"])
+	}
+	if cacheRestoreSvc["thor-2"] != config.WorkerServiceName {
+		t.Fatalf("expected thor-2 cache restore serviceId=%q, got %q", config.WorkerServiceName, cacheRestoreSvc["thor-2"])
+	}
+	for _, sn := range []string{"thor-1", "thor-2"} {
+		c := deployedCompose[sn]
+		for _, sub := range []string{"cache", "triton", "nv"} {
+			wantMount := fmt.Sprintf("${LZC_AGENT_CACHE_DIR}/%s/%s:/root/.%s", cacheFingerprint, sub, sub)
+			if !strings.Contains(c, wantMount) {
+				t.Fatalf("%s compose missing warm-cache mount %q:\n%s", sn, wantMount, c)
+			}
+		}
+	}
+}
